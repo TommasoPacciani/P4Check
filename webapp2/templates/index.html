@@ -1,0 +1,1372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>P4 Verifier</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.2/codemirror.min.css">
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+            height: 100vh;
+            display: flex;
+            background: #f5f7f9;
+            color: #24292e;
+        }
+
+        .sidebar {
+            width: 240px;
+            background: #ffffff;
+            border-right: 1px solid #e1e4e8;
+            padding: 16px 12px;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .sidebar h3 {
+            font-size: 12px;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            color: #586069;
+            margin-bottom: 16px;
+            padding-left: 8px;
+        }
+
+        .file-list {
+            list-style: none;
+            flex: 1;
+            overflow-y: auto;
+        }
+
+        .file-item {
+            padding: 8px 12px;
+            cursor: pointer;
+            border-radius: 6px;
+            font-size: 14px;
+            margin-bottom: 2px;
+            transition: background 0.15s;
+            color: #444d56;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .file-item:hover {
+            background: #f6f8fa;
+        }
+
+        .file-item.active {
+            background: #f1f8ff;
+            color: #0366d6;
+            font-weight: 500;
+        }
+
+        .file-item.editing input {
+            width: 100%;
+            background: #ffffff;
+            border: 1px solid #0366d6;
+            color: #24292e;
+            padding: 4px 8px;
+            font-size: 14px;
+            font-family: inherit;
+            outline: none;
+            border-radius: 4px;
+            box-shadow: 0 0 0 3px rgba(3, 102, 214, 0.1);
+        }
+
+        .add-file-btn {
+            width: 100%;
+            padding: 10px 12px;
+            margin-top: 12px;
+            background: #ffffff;
+            border: 1px solid #e1e4e8;
+            color: #24292e;
+            cursor: pointer;
+            border-radius: 6px;
+            font-size: 13px;
+            font-weight: 500;
+            transition: all 0.1s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+        }
+
+        .add-file-btn:hover {
+            background: #f6f8fa;
+            border-color: #d1d5da;
+        }
+
+        .add-file-btn:active {
+            background: #edeff2;
+        }
+
+        .main-content {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+        }
+
+        .header {
+            background: #ffffff;
+            border-bottom: 1px solid #e1e4e8;
+            padding: 12px 24px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            z-index: 10;
+        }
+
+        .header h1 {
+            font-size: 1.25rem;
+            font-weight: 600;
+            color: #24292e;
+        }
+
+        .model-toggle {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            border: 1px solid #e1e4e8;
+            border-radius: 6px;
+            overflow: hidden;
+            background: #f6f8fa;
+        }
+
+        .model-toggle label {
+            font-size: 12px;
+            padding: 6px 10px;
+            cursor: pointer;
+            color: #444d56;
+            border-right: 1px solid #e1e4e8;
+            user-select: none;
+        }
+
+        .model-toggle label:last-child { border-right: none; }
+
+        .model-toggle input { display: none; }
+
+        .model-toggle input:checked + span {
+            color: #0366d6;
+            font-weight: 600;
+        }
+
+        .model-toggle label.disabled {
+            color: #b9bdc4;
+            cursor: not-allowed;
+            background: #fbfcfd;
+        }
+
+        .compile-btn {
+            padding: 8px 20px;
+            background: #2ea44f;
+            border: 1px solid rgba(27, 31, 35, 0.15);
+            color: white;
+            cursor: pointer;
+            border-radius: 6px;
+            font-size: 14px;
+            font-weight: 600;
+            transition: background 0.2s;
+        }
+
+        .compile-btn:hover {
+            background: #2c974b;
+        }
+
+        .compile-btn:active {
+            background: #298e46;
+            box-shadow: inset 0 1px 0 rgba(20, 70, 32, 0.2);
+        }
+
+        .compile-btn:disabled {
+            background: #94d3a2;
+            cursor: not-allowed;
+            border-color: rgba(27, 31, 35, 0.1);
+        }
+
+        .editors-container {
+            flex: 1;
+            display: flex;
+            overflow: hidden;
+            padding: 12px;
+            gap: 12px;
+        }
+
+        .editors-row {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            min-width: 0;
+        }
+
+        .editor-pane {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            border: 1px solid #e1e4e8;
+            border-radius: 8px;
+            overflow: hidden;
+            background: #ffffff;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+        }
+
+        .editor-header {
+            background: #f6f8fa;
+            padding: 8px 16px;
+            border-bottom: 1px solid #e1e4e8;
+            font-weight: 600;
+            font-size: 12px;
+            color: #586069;
+        }
+
+        .editor-header.with-select {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 6px 12px 6px 16px;
+        }
+
+        .editor-select {
+            min-width: 140px;
+            background: #ffffff;
+            border: 1px solid #d1d5da;
+            color: #24292e;
+            padding: 4px 8px;
+            border-radius: 6px;
+            font-size: 12px;
+            font-family: inherit;
+            outline: none;
+        }
+
+        .editor-select:focus {
+            border-color: #0366d6;
+            box-shadow: 0 0 0 3px rgba(3, 102, 214, 0.1);
+        }
+
+        .editor-wrapper {
+            flex: 1;
+            overflow: hidden;
+        }
+
+        .CodeMirror {
+            height: 100%;
+            font-size: 13px;
+            font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Monaco, Consolas, Liberation Mono, Courier New, monospace;
+        }
+
+        .output-container {
+            width: 400px;
+            min-width: 300px;
+            display: flex;
+            flex-direction: column;
+            border: 1px solid #e1e4e8;
+            border-radius: 8px;
+            background: #ffffff;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+        }
+
+        .output-tabs {
+            display: flex;
+            background: #f6f8fa;
+            border-bottom: 1px solid #e1e4e8;
+            padding: 0 8px;
+            overflow-x: auto;
+        }
+
+        .output-tab {
+            padding: 10px 12px;
+            background: transparent;
+            border: none;
+            border-bottom: 2px solid transparent;
+            color: #586069;
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 500;
+            transition: all 0.2s;
+            white-space: nowrap;
+        }
+
+        .output-tab:hover {
+            color: #24292e;
+        }
+
+        .output-tab.active {
+            color: #0366d6;
+            border-bottom-color: #0366d6;
+        }
+
+        .output-content {
+            flex: 1;
+            padding: 16px;
+            overflow: auto;
+            font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Monaco, Consolas, Liberation Mono, Courier New, monospace;
+            font-size: 12px;
+            line-height: 1.6;
+            white-space: pre-wrap;
+            color: #24292e;
+        }
+
+        .output-panel {
+            display: none;
+            height: 100%;
+        }
+
+        .output-panel.active {
+            display: block;
+        }
+
+        .result-verified {
+            color: #28a745;
+            font-weight: 600;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .result-counterexample {
+            color: #d73a49;
+            font-weight: 600;
+        }
+
+        .result-error {
+            color: #e36209;
+        }
+
+        .loading-indicator {
+            display: none;
+            align-items: center;
+            gap: 8px;
+            color: #586069;
+            font-size: 13px;
+        }
+
+        .loading-indicator.active {
+            display: flex;
+        }
+
+        .spinner {
+            width: 16px;
+            height: 16px;
+            border: 2px solid rgba(3, 102, 214, 0.2);
+            border-top-color: #0366d6;
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        .status-indicator {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 13px;
+            color: #586069;
+        }
+
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #d1d5da;
+        }
+
+        .status-dot.success {
+            background: #28a745;
+        }
+
+        .status-dot.error {
+            background: #d73a49;
+        }
+
+        .placeholder-text {
+            color: #6a737d;
+            font-style: italic;
+        }
+
+        /* Debugger panel styles */
+        .debugger-panel {
+            display: flex;
+            flex-direction: column;
+            height: 100%;
+            min-height: 0;
+            gap: 16px;
+        }
+
+        .debug-section {
+            border: 1px solid #e1e4e8;
+            border-radius: 6px;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            min-height: 0;
+        }
+
+        .debug-section-header {
+            background: #f6f8fa;
+            padding: 6px 12px;
+            font-size: 11px;
+            font-weight: 600;
+            text-transform: uppercase;
+            color: #586069;
+            border-bottom: 1px solid #e1e4e8;
+        }
+
+        .debug-section-body {
+            padding: 8px 12px;
+            overflow-y: auto;
+            flex: 1;
+            min-height: 0;
+            background: #ffffff;
+        }
+
+        .debug-var {
+            padding: 2px 0;
+            font-size: 12px;
+            border-bottom: 1px solid #f6f8fa;
+        }
+
+        .debug-var:last-child {
+            border-bottom: none;
+        }
+
+        .debug-var-name {
+            color: #005cc5;
+        }
+
+        .debug-var-value {
+            color: #22863a;
+        }
+
+        .debug-scope-label {
+            color: #6a737d;
+            font-size: 11px;
+            padding: 8px 0 4px;
+            font-weight: 600;
+        }
+
+        .debug-history-item {
+            padding: 4px 8px;
+            font-size: 12px;
+            cursor: pointer;
+            border-radius: 4px;
+            transition: background 0.1s;
+            color: #444d56;
+        }
+
+        .debug-history-item:hover {
+            background: #f6f8fa;
+            color: #0366d6;
+        }
+
+        .debug-history-item.current {
+            background: #fffbdd;
+            color: #735c0f;
+            font-weight: 600;
+        }
+
+        .debug-localization-list {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .debug-localization-item {
+            width: 100%;
+            text-align: left;
+            background: #ffffff;
+            border: 1px solid #e1e4e8;
+            border-radius: 6px;
+            color: #24292e;
+            cursor: pointer;
+            font-family: inherit;
+            padding: 10px;
+            transition: all 0.1s;
+        }
+
+        .debug-localization-item:hover {
+            border-color: #0366d6;
+            background: #f1f8ff;
+        }
+
+        .debug-localization-kind {
+            color: #005cc5;
+            font-size: 12px;
+            font-weight: 600;
+            margin-bottom: 4px;
+        }
+
+        .debug-localization-loc {
+            color: #735c0f;
+            font-size: 11px;
+            margin-bottom: 4px;
+        }
+
+        .debug-localization-reason {
+            color: #586069;
+            font-size: 11px;
+            line-height: 1.4;
+        }
+
+        .debug-location {
+            font-size: 14px;
+            color: #24292e;
+            font-weight: 600;
+            margin-bottom: 4px;
+        }
+
+        .debug-meta {
+            font-size: 12px;
+            color: #6a737d;
+            margin-bottom: 8px;
+        }
+
+        .debug-start-btn {
+            display: inline-block;
+            margin-top: 12px;
+            padding: 8px 16px;
+            background: #ffffff;
+            color: #0366d6;
+            border: 1px solid #e1e4e8;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 500;
+            transition: all 0.1s;
+        }
+        .debug-start-btn:hover {
+            background: #f1f8ff;
+            border-color: #0366d6;
+        }
+
+        /* Epoch selector strip */
+        .epoch-strip {
+            display: flex;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+
+        .epoch-chip {
+            padding: 4px 10px;
+            font-size: 12px;
+            border: 1px solid #e1e4e8;
+            border-radius: 999px;
+            background: #ffffff;
+            color: #444d56;
+            cursor: pointer;
+            transition: all 0.1s;
+        }
+
+        .epoch-chip:hover { border-color: #0366d6; }
+
+        .epoch-chip.active {
+            background: #0366d6;
+            border-color: #0366d6;
+            color: #ffffff;
+            font-weight: 600;
+        }
+
+        .epoch-chip.dropped { border-color: #d73a49; }
+
+        .debug-input-row {
+            display: flex;
+            gap: 6px;
+            margin-top: 8px;
+        }
+
+        .debug-input {
+            flex: 1;
+            background: #ffffff;
+            border: 1px solid #d1d5da;
+            color: #24292e;
+            padding: 6px 8px;
+            border-radius: 6px;
+            font-size: 12px;
+            font-family: ui-monospace, Menlo, monospace;
+            outline: none;
+        }
+
+        .debug-input:focus { border-color: #0366d6; box-shadow: 0 0 0 3px rgba(3,102,214,0.1); }
+
+        .debug-mini-btn {
+            background: #ffffff;
+            border: 1px solid #e1e4e8;
+            color: #24292e;
+            border-radius: 6px;
+            padding: 6px 10px;
+            font-size: 12px;
+            cursor: pointer;
+        }
+        .debug-mini-btn:hover { border-color: #0366d6; background: #f1f8ff; }
+
+        .debug-log {
+            background: #fafbfc;
+            border: 1px solid #e1e4e8;
+            border-radius: 6px;
+            padding: 8px;
+            font-size: 11px;
+            line-height: 1.5;
+            white-space: pre-wrap;
+            max-height: 160px;
+            overflow: auto;
+            margin-top: 8px;
+        }
+
+        /* Floating debug toolbar */
+        .debug-toolbar {
+            display: none;
+            position: fixed;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 1000;
+            background: #ffffff;
+            border: 1px solid #e1e4e8;
+            border-radius: 8px;
+            box-shadow: 0 8px 24px rgba(149, 157, 165, 0.2);
+            padding: 6px;
+            display: none;
+            flex-direction: row;
+            align-items: center;
+            gap: 4px;
+        }
+
+        .debug-toolbar.active {
+            display: flex;
+        }
+
+        .debug-toolbar-drag {
+            cursor: grab;
+            padding: 4px 10px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            border-right: 1px solid #e1e4e8;
+            margin-right: 4px;
+        }
+
+        .debug-toolbar-grip {
+            color: #d1d5da;
+            font-size: 16px;
+            letter-spacing: 2px;
+        }
+
+        .debug-toolbar-loc {
+            font-size: 12px;
+            color: #24292e;
+            font-weight: 600;
+            font-family: inherit;
+        }
+
+        .debug-toolbar-buttons {
+            display: flex;
+            align-items: center;
+            gap: 2px;
+        }
+
+        .dtb {
+            width: 32px;
+            height: 32px;
+            border: none;
+            border-radius: 6px;
+            background: transparent;
+            color: #586069;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.1s;
+        }
+
+        .dtb:hover:not(:disabled) {
+            background: #f6f8fa;
+            color: #0366d6;
+        }
+
+        .dtb:disabled {
+            opacity: 0.3;
+            cursor: not-allowed;
+        }
+
+        .dtb-quit {
+            color: #d73a49;
+        }
+
+        .dtb-quit:hover:not(:disabled) {
+            background: #ffeef0;
+            color: #d73a49;
+        }
+
+        .dtb-sep {
+            width: 1px;
+            height: 20px;
+            background: #e1e4e8;
+            margin: 0 6px;
+        }
+    </style>
+</head>
+<body>
+    <!-- Floating debug toolbar -->
+    <div class="debug-toolbar" id="debugToolbar">
+        <div class="debug-toolbar-drag" id="debugToolbarDrag">
+            <span class="debug-toolbar-grip">:::</span>
+            <span class="debug-toolbar-loc" id="debugToolbarLoc"></span>
+        </div>
+        <div class="debug-toolbar-buttons">
+            <button class="dtb" id="dtbBack" onclick="sendDebugCommand({cmd:'back'})" title="Back">
+                <svg width="16" height="16" viewBox="0 0 16 16"><path d="M9 3L4 8l5 5M4 8h9" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button class="dtb" id="dtbInto" onclick="sendDebugCommand({cmd:'step-into'})" title="Step Into (F11)">
+                <svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 1v8.5M8 9.5l-3-3M8 9.5l3-3M8 11.5a2.5 2.5 0 100 5 2.5 2.5 0 000-5z" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>
+            </button>
+            <button class="dtb" id="dtbNext" onclick="sendDebugCommand({cmd:'step-over'})" title="Step Over (F10)">
+                <svg width="16" height="16" viewBox="0 0 16 16"><path d="M2 8h8M10 8l-3-3M10 8l-3 3M12 3a3 3 0 010 6" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/></svg>
+            </button>
+            <div class="dtb-sep"></div>
+            <button class="dtb dtb-quit" id="dtbQuit" onclick="stopDebugSession()" title="Stop Debugging">
+                <svg width="16" height="16" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx="1" fill="currentColor"/></svg>
+            </button>
+        </div>
+    </div>
+
+    <div class="sidebar">
+        <h3>Programs</h3>
+        <ul class="file-list" id="fileList"></ul>
+        <button class="add-file-btn" id="addFileBtn">+ New Program</button>
+    </div>
+
+    <div class="main-content">
+        <div class="header">
+            <h1>P4Check</h1>
+            <div style="display: flex; align-items: center; gap: 16px;">
+                <div class="model-toggle" id="modelToggle" title="Control-plane input model">
+                    <label><input type="radio" name="model" value="byactions-fresh" checked><span>ByActions&nbsp;Fresh</span></label>
+                    <label class="disabled" title="not yet wired through"><input type="radio" name="model" value="byactions-fixed" disabled><span>ByActions&nbsp;Fixed</span></label>
+                    <label class="disabled" title="not yet wired through"><input type="radio" name="model" value="byentries" disabled><span>ByEntries</span></label>
+                </div>
+                <div class="status-indicator" id="statusIndicator">
+                    <span class="status-dot" id="statusDot"></span>
+                    <span id="statusText">Ready</span>
+                </div>
+                <div class="loading-indicator" id="loadingIndicator">
+                    <div class="spinner"></div>
+                    <span>Verifying...</span>
+                </div>
+                <button class="compile-btn" id="compileBtn">Verify</button>
+            </div>
+        </div>
+
+        <div class="editors-container">
+            <div class="editors-row">
+                <div class="editor-pane" style="flex: 3;">
+                    <div class="editor-header">P4 Program</div>
+                    <div class="editor-wrapper" id="programEditor"></div>
+                </div>
+                <div class="editor-pane" style="flex: 1;">
+                    <div class="editor-header with-select">
+                        <span>Specification (.p4-ltl)</span>
+                        <select id="specSelect" class="editor-select"></select>
+                    </div>
+                    <div class="editor-wrapper" id="specEditor"></div>
+                </div>
+            </div>
+
+            <div class="output-container">
+                <div class="output-tabs">
+                    <button class="output-tab active" data-panel="result">Result</button>
+                    <button class="output-tab" data-panel="debugger">Debugger</button>
+                </div>
+                <div class="output-content">
+                    <div class="output-panel active" id="result">
+                        <span class="placeholder-text">Select a property, then press Verify.</span>
+                    </div>
+                    <div class="output-panel" id="debugger">
+                        <span class="placeholder-text">Debugger will activate when a counterexample is found...</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.2/codemirror.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.2/mode/clike/clike.min.js"></script>
+    <script>
+        // Global state
+        let tests = {};
+        let currentTest = null;
+        let currentSpecId = null;
+        let programEditor = null;
+        let specEditor = null;
+        let suppressEditorSync = false;
+
+        // Debug session state
+        let debugSessionId = null;
+        let debugState = null;          // last view frame
+        let debugBusy = false;
+        let debugActive = false;
+        let savedEditorContent = null;  // original source before debug swap
+
+        function selectedModel() {
+            const r = document.querySelector('input[name="model"]:checked');
+            return r ? r.value : 'byactions-fresh';
+        }
+
+        // Initialize editors
+        document.addEventListener('DOMContentLoaded', async () => {
+            programEditor = CodeMirror(document.getElementById('programEditor'), {
+                mode: 'text/x-csrc', lineNumbers: true, indentUnit: 4, tabSize: 4
+            });
+            specEditor = CodeMirror(document.getElementById('specEditor'), {
+                mode: 'text/x-csrc', lineNumbers: true, indentUnit: 4, tabSize: 4
+            });
+
+            document.getElementById('specSelect').addEventListener('change', (event) => {
+                switchToSpec(event.target.value);
+            });
+
+            programEditor.on('change', () => {
+                if (!suppressEditorSync && currentTest && tests[currentTest]) {
+                    tests[currentTest].program = programEditor.getValue();
+                    markDirty();
+                }
+            });
+            specEditor.on('change', () => {
+                const spec = getCurrentSpec();
+                if (!suppressEditorSync && spec) {
+                    spec.content = specEditor.getValue();
+                    markDirty();
+                }
+            });
+
+            await loadExamples();
+        });
+
+        async function loadExamples() {
+            try {
+                const response = await fetch('/examples');
+                tests = await response.json();
+
+                const fileList = document.getElementById('fileList');
+                fileList.innerHTML = '';
+                Object.keys(tests).sort((a, b) => getDisplayName(a).localeCompare(getDisplayName(b)))
+                    .forEach(name => addFileToList(name));
+
+                if (Object.keys(tests).length > 0) {
+                    const defaultTest = tests['basic'] ? 'basic' : Object.keys(tests)[0];
+                    switchToTest(defaultTest);
+                }
+            } catch (err) {
+                console.error('Failed to load examples:', err);
+            }
+        }
+
+        function getDisplayName(name) { return tests[name]?.display_name || name; }
+        function getCurrentSpecs() { return tests[currentTest]?.specs || []; }
+        function getCurrentSpec() { return getCurrentSpecs().find(s => s.id === currentSpecId) || null; }
+
+        function addFileToList(name) {
+            const li = document.createElement('li');
+            li.className = 'file-item';
+            li.dataset.file = name;
+            li.textContent = getDisplayName(name);
+            li.addEventListener('click', () => {
+                if (!li.classList.contains('editing')) switchToTest(name);
+            });
+            li.addEventListener('dblclick', () => enableRenaming(li));
+            document.getElementById('fileList').appendChild(li);
+        }
+
+        function setEditorValueSilently(editor, value) {
+            suppressEditorSync = true;
+            try { editor.setValue(value); } finally { suppressEditorSync = false; }
+        }
+
+        function populateSpecSelector() {
+            const select = document.getElementById('specSelect');
+            const specs = getCurrentSpecs();
+            select.innerHTML = '';
+            specs.forEach(spec => {
+                const option = document.createElement('option');
+                option.value = spec.id;
+                option.textContent = spec.display_name || spec.id;
+                option.title = spec.spec_file || spec.id;
+                select.appendChild(option);
+            });
+            select.disabled = specs.length <= 1;
+        }
+
+        async function switchToTest(testName) {
+            if (debugSessionId || debugActive) await stopDebugSession();
+
+            document.querySelectorAll('.file-item').forEach(i => i.classList.remove('active'));
+            const activeItem = document.querySelector(`[data-file="${testName}"]`);
+            if (activeItem) activeItem.classList.add('active');
+
+            currentTest = testName;
+            if (tests[testName]) {
+                setEditorValueSilently(programEditor, tests[testName].program || '');
+                populateSpecSelector();
+                const initialSpecId = tests[testName].selected_spec_id || tests[testName].specs?.[0]?.id || null;
+                switchToSpec(initialSpecId);
+            }
+        }
+
+        async function switchToSpec(specId) {
+            if (!currentTest || !tests[currentTest]) return;
+            if (debugSessionId || debugActive) await stopDebugSession();
+
+            const specs = getCurrentSpecs();
+            const nextSpec = specs.find(s => s.id === specId) || specs[0] || null;
+            currentSpecId = nextSpec ? nextSpec.id : null;
+            tests[currentTest].selected_spec_id = currentSpecId;
+
+            const select = document.getElementById('specSelect');
+            if (select) select.value = currentSpecId || '';
+
+            setEditorValueSilently(specEditor, nextSpec ? nextSpec.content || '' : '');
+            resetResultPanel();
+        }
+
+        function resetResultPanel() {
+            document.getElementById('result').innerHTML =
+                '<span class="placeholder-text">Press Verify to check the property.</span>';
+            document.getElementById('debugger').innerHTML =
+                '<span class="placeholder-text">Debugger will activate when a counterexample is found...</span>';
+        }
+
+        function enableRenaming(item) {
+            const oldName = item.dataset.file;
+            const oldDisplayName = getDisplayName(oldName);
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.value = oldDisplayName;
+            item.classList.add('editing');
+            item.textContent = '';
+            item.appendChild(input);
+            input.focus(); input.select();
+
+            function finishRename() {
+                const newName = input.value.trim();
+                item.classList.remove('editing');
+                if (newName && newName !== oldDisplayName && !tests[newName]) {
+                    tests[newName] = { ...tests[oldName], display_name: newName };
+                    delete tests[oldName];
+                    if (currentTest === oldName) currentTest = newName;
+                    item.dataset.file = newName;
+                    item.textContent = newName;
+                } else {
+                    item.textContent = oldDisplayName;
+                }
+            }
+            input.addEventListener('blur', finishRename);
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') finishRename();
+                else if (e.key === 'Escape') { item.classList.remove('editing'); item.textContent = oldDisplayName; }
+            });
+        }
+
+        document.getElementById('addFileBtn').addEventListener('click', () => {
+            let counter = 1;
+            let testName = 'newTest';
+            while (tests[testName]) testName = `newTest${counter++}`;
+            tests[testName] = {
+                display_name: testName,
+                program: '// New P4 program\n',
+                selected_spec_id: 'default',
+                specs: [{ id: 'default', display_name: 'default', spec_file: `${testName}.p4-ltl`, content: '// New property\n' }]
+            };
+            addFileToList(testName);
+            switchToTest(testName);
+            const newItem = document.querySelector(`[data-file="${testName}"]`);
+            if (newItem) enableRenaming(newItem);
+        });
+
+        // Tab switching
+        document.querySelectorAll('.output-tab').forEach(tab => {
+            tab.addEventListener('click', () => switchToTab(tab.dataset.panel));
+        });
+        function switchToTab(panelId) {
+            document.querySelectorAll('.output-tab').forEach(t => t.classList.remove('active'));
+            document.querySelectorAll('.output-panel').forEach(p => p.classList.remove('active'));
+            const tab = document.querySelector(`.output-tab[data-panel="${panelId}"]`);
+            if (tab) tab.classList.add('active');
+            document.getElementById(panelId).classList.add('active');
+        }
+
+        // =====================================================================
+        // Verify (one-shot)  ->  /verify
+        // =====================================================================
+        document.getElementById('compileBtn').addEventListener('click', runVerify);
+
+        async function runVerify() {
+            const loadingIndicator = document.getElementById('loadingIndicator');
+            const statusDot = document.getElementById('statusDot');
+            const statusText = document.getElementById('statusText');
+            if (debugSessionId || debugActive) await stopDebugSession();
+
+            loadingIndicator.classList.add('active');
+            statusDot.className = 'status-dot';
+            statusText.textContent = 'Verifying...';
+            switchToTab('result');
+
+            try {
+                const data = await postJSON('/verify', {
+                    program: programEditor.getValue(),
+                    spec: specEditor.getValue(),
+                    model: selectedModel()
+                });
+                renderVerdict(data);
+                const ok = data.verdict === 'proved';
+                statusDot.className = 'status-dot ' + (ok ? 'success' : (data.verdict === 'refuted' ? 'error' : ''));
+                statusText.textContent = 'Verdict: ' + (data.verdict || 'error');
+            } catch (error) {
+                document.getElementById('result').innerHTML =
+                    `<span class="result-error">\u26A0 Network error: ${escapeHtml(error.message)}</span>`;
+                statusDot.className = 'status-dot error';
+                statusText.textContent = 'Error';
+            } finally {
+                loadingIndicator.classList.remove('active');
+            }
+        }
+
+        function renderVerdict(v) {
+            const status = v.verdict || 'error';
+            const cls = status === 'proved' ? 'result-verified'
+                      : status === 'refuted' ? 'result-counterexample' : 'result-error';
+            const icon = status === 'proved' ? '\u2714 ' : status === 'refuted' ? '\u2718 ' : '\u26A0 ';
+            const depth = (v.depth === null || v.depth === undefined) ? '' : ` (k=${v.depth})`;
+            const epochs = v.epochs || [];
+
+            const epochRows = epochs.map(e =>
+                `<button class="debug-localization-item" onclick="startDebugSession(${e.index})">
+                    <div class="debug-localization-kind">Epoch ${e.index}${e.dropped ? ' \u00b7 dropped' : ''}</div>
+                    <div class="debug-localization-reason">${escapeHtml(e.summary || (e.events + ' events'))}</div>
+                 </button>`).join('');
+
+            const startBtn = epochs.length
+                ? `<div class="debug-start-btn" onclick="startDebugSession(0)">Debug counterexample \u2192</div>`
+                : '';
+
+            document.getElementById('result').innerHTML = `
+                <div class="debugger-panel">
+                    <div class="${cls}" style="font-size:14px;">${icon}${escapeHtml(status.toUpperCase())}${depth}</div>
+                    <div class="debug-meta">${escapeHtml(v.reason || '')}</div>
+                    ${epochs.length ? `
+                        <div class="debug-section">
+                            <div class="debug-section-header">Counterexample epochs</div>
+                            <div class="debug-section-body">
+                                <div class="debug-localization-list">${epochRows}</div>
+                            </div>
+                        </div>
+                        ${startBtn}
+                    ` : ''}
+                </div>`;
+        }
+
+        // =====================================================================
+        // Debugger  ->  /debug/start, /debug/command, /debug/stop
+        // =====================================================================
+        async function startDebugSession(epochIndex) {
+            if (debugSessionId || debugActive) await stopDebugSession();
+            switchToTab('debugger');
+            const panel = document.getElementById('debugger');
+            panel.innerHTML = '<span class="placeholder-text">Starting verify \u2192 debug session...</span>';
+
+            let data;
+            try {
+                data = await postJSON('/debug/start', {
+                    program: programEditor.getValue(),
+                    spec: specEditor.getValue(),
+                    model: selectedModel()
+                });
+            } catch (err) {
+                panel.innerHTML = `<span class="result-error">Network error: ${escapeHtml(err.message)}</span>`;
+                return;
+            }
+            if (data.error) {
+                panel.innerHTML = `<span class="result-error">Error: ${escapeHtml(data.error)}</span>`
+                    + (data.stderr ? `<pre class="debug-log">${escapeHtml(data.stderr)}</pre>` : '');
+                return;
+            }
+            if (!data.session_id || !data.ready) {
+                panel.innerHTML = '<span class="result-error">verify-debug-frontend2 did not return a ready response.</span>';
+                return;
+            }
+
+            debugSessionId = data.session_id;
+            enterDebugMode(data.ready.source || programEditor.getValue());
+            buildDebuggerSkeleton();
+            applyState(data.ready);
+            if (typeof epochIndex === 'number' && epochIndex > 0) {
+                sendDebugCommand({ cmd: 'select-epoch', index: epochIndex });
+            }
+        }
+
+        function buildDebuggerSkeleton() {
+            document.getElementById('debugger').innerHTML = `
+                <div class="debugger-panel">
+                    <div class="debug-section">
+                        <div class="debug-section-header">Epochs (select to switch)</div>
+                        <div class="debug-section-body"><div class="epoch-strip" id="dbgEpochs"></div></div>
+                    </div>
+                    <div class="debug-section">
+                        <div class="debug-section-header">MVD State</div>
+                        <div class="debug-section-body" id="dbgState"></div>
+                    </div>
+                    <div class="debug-section">
+                        <div class="debug-section-header">Inspect</div>
+                        <div class="debug-section-body">
+                            <div class="debug-input-row">
+                                <input class="debug-input" id="bpInput" placeholder="breakpoint: expr@Loc (e.g. meta.alarm_state == 1@MyIngress)">
+                                <button class="debug-mini-btn" onclick="runBreakpoint()">Run to</button>
+                            </div>
+                            <div class="debug-input-row">
+                                <input class="debug-input" id="evalInput" placeholder="evaluate expression at current node">
+                                <button class="debug-mini-btn" onclick="runEval()">Eval</button>
+                                <button class="debug-mini-btn" onclick="sendDebugCommand({cmd:'env'})">Env</button>
+                            </div>
+                            <div class="debug-log" id="dbgLog"></div>
+                        </div>
+                    </div>
+                </div>`;
+        }
+
+        function runBreakpoint() {
+            const expr = document.getElementById('bpInput').value.trim();
+            if (expr) sendDebugCommand({ cmd: 'breakpoint', expr });
+        }
+        function runEval() {
+            const expr = document.getElementById('evalInput').value.trim();
+            if (expr) sendDebugCommand({ cmd: 'eval', expr });
+        }
+
+        async function sendDebugCommand(command) {
+            if (!debugSessionId || debugBusy) return;
+            if (!command || typeof command !== 'object') return;
+            debugBusy = true;
+            updateDebugButtons();
+            try {
+                const data = await postJSON('/debug/command', { session_id: debugSessionId, command });
+                if (data.error) {
+                    debugSessionId = null; debugState = null; exitDebugMode();
+                    document.getElementById('debugger').innerHTML = `<span class="result-error">${escapeHtml(data.error)}</span>`;
+                    return;
+                }
+                if (data.type === 'done') {
+                    debugSessionId = null; debugState = null; exitDebugMode();
+                    document.getElementById('debugger').innerHTML = '<span class="placeholder-text">Debug session ended.</span>';
+                    return;
+                }
+                applyState(data);
+            } catch (err) {
+                document.getElementById('debugger').innerHTML = `<span class="result-error">Command failed: ${escapeHtml(err.message)}</span>`;
+            } finally {
+                debugBusy = false;
+                updateDebugButtons();
+            }
+        }
+
+        function applyState(state) {
+            debugState = state;
+
+            // epoch strip
+            const eps = document.getElementById('dbgEpochs');
+            if (eps) {
+                const chips = (state.epochs || []).map(e =>
+                    `<span class="epoch-chip ${e.active ? 'active' : ''} ${e.dropped ? 'dropped' : ''}"
+                           onclick="sendDebugCommand({cmd:'select-epoch', index:${e.index}})">
+                        epoch ${e.index}${e.dropped ? ' \u00b7 drop' : ''} \u00b7 ${e.events}ev
+                     </span>`).join('');
+                eps.innerHTML = chips || '<span class="placeholder-text">no epochs (nothing to debug)</span>';
+            }
+
+            // mvd state
+            const host = document.getElementById('dbgState');
+            const cur = state.current;
+            if (cur && cur.line) highlightEditorLine(cur.line);
+            updateToolbarLoc(cur);
+
+            const curText = cur
+                ? `${escapeHtml(cur.label)} [${escapeHtml(cur.phase)}]${cur.line ? ' @ L' + cur.line : ''}`
+                : '&lt;none&gt;';
+            const steps = (state.steps || []).map(a =>
+                `<button class="debug-localization-item" onclick="sendDebugCommand({cmd:'nav', index:${a.index}})">
+                    <div class="debug-localization-kind">[${a.index}] step</div>
+                    <div class="debug-localization-reason">${escapeHtml(a.label || '')}</div>
+                 </button>`).join('');
+            const jumps = (state.jumps || []).map(a =>
+                `<div class="debug-history-item" onclick="sendDebugCommand({cmd:'jump', index:${a.index}})">j${a.index}: ${escapeHtml(a.label || '')}</div>`).join('');
+            const env = (state.env || []).filter(l => l && l !== '<no current state>');
+            const envBlock = env.length
+                ? `<div class="debug-scope-label">Environment</div>` +
+                  env.map(l => `<div class="debug-var">${escapeHtml(l)}</div>`).join('')
+                : '';
+
+            if (host) {
+                host.innerHTML = `
+                    <div class="debug-location">${curText}</div>
+                    <div class="debug-meta">${cur ? escapeHtml(cur.summary || '') : 'No current node'}</div>
+                    <div class="debug-scope-label">Step (branch options)</div>
+                    <div class="debug-localization-list">${steps || '<span class="placeholder-text">no branch options</span>'}</div>
+                    <div class="debug-scope-label">History (jump)</div>
+                    ${jumps || '<span class="placeholder-text">no history</span>'}
+                    ${envBlock}`;
+            }
+
+            if (state.output && state.output.length) logDebug(state.output.join('\n'));
+            updateDebugButtons();
+        }
+
+        function logDebug(text) {
+            const log = document.getElementById('dbgLog');
+            if (!log) return;
+            log.textContent += (log.textContent ? '\n' : '') + text;
+            log.scrollTop = log.scrollHeight;
+        }
+
+        function updateToolbarLoc(cur) {
+            const loc = document.getElementById('debugToolbarLoc');
+            if (loc) loc.textContent = cur ? `${cur.label}${cur.phase ? ' [' + cur.phase + ']' : ''}${cur.line ? ' : L' + cur.line : ''}` : '';
+        }
+
+        async function stopDebugSession() {
+            if (!debugSessionId) { exitDebugMode(); return; }
+            try {
+                await postJSON('/debug/stop', { session_id: debugSessionId });
+            } catch (e) { /* ignore */ }
+            debugSessionId = null;
+            debugState = null;
+            exitDebugMode();
+        }
+
+        function enterDebugMode(preprocessedSource) {
+            savedEditorContent = programEditor.getValue();
+            debugActive = true;
+            setEditorValueSilently(programEditor, preprocessedSource);
+            programEditor.setOption('readOnly', true);
+            const editorHeader = document.querySelector('.editor-pane:first-child .editor-header');
+            if (editorHeader) {
+                editorHeader.textContent = 'P4 Program (Preprocessed \u2014 Debug Mode)';
+                editorHeader.style.color = '#0366d6';
+            }
+            document.getElementById('debugToolbar').classList.add('active');
+            updateDebugButtons();
+        }
+
+        function exitDebugMode() {
+            document.getElementById('debugToolbar').classList.remove('active');
+            if (currentHighlight !== null) {
+                programEditor.removeLineClass(currentHighlight, 'background', 'debug-highlight-line');
+                currentHighlight = null;
+            }
+            if (!debugActive) return;
+            debugActive = false;
+            programEditor.setOption('readOnly', false);
+            if (savedEditorContent !== null) {
+                setEditorValueSilently(programEditor, savedEditorContent);
+                savedEditorContent = null;
+            }
+            const editorHeader = document.querySelector('.editor-pane:first-child .editor-header');
+            if (editorHeader) { editorHeader.textContent = 'P4 Program'; editorHeader.style.color = ''; }
+        }
+
+        function updateDebugButtons() {
+            const live = !!debugSessionId && !debugBusy;
+            const st = debugState || {};
+            const canBack = live && st.can_back === true;
+            const canStep = live && st.at_end !== true;
+            const setEnabled = (id, on) => {
+                const btn = document.getElementById(id);
+                if (btn) btn.disabled = !on;
+            };
+            setEnabled('dtbBack', canBack);
+            setEnabled('dtbInto', canStep);
+            setEnabled('dtbNext', canStep);
+            const quit = document.getElementById('dtbQuit');
+            if (quit) quit.disabled = !debugSessionId;
+        }
+
+        function markDirty() {
+            if (debugSessionId || debugActive) stopDebugSession();
+        }
+
+        // Highlight a line in the program editor
+        let currentHighlight = null;
+        function highlightEditorLine(lineNum) {
+            if (currentHighlight !== null) {
+                programEditor.removeLineClass(currentHighlight, 'background', 'debug-highlight-line');
+            }
+            if (lineNum >= 1) {
+                const line = lineNum - 1;
+                programEditor.addLineClass(line, 'background', 'debug-highlight-line');
+                programEditor.scrollIntoView({ line, ch: 0 }, 100);
+                currentHighlight = line;
+            }
+        }
+
+        async function postJSON(url, body) {
+            const res = await fetch(url, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+            return res.json();
+        }
+
+        function escapeHtml(str) {
+            if (str === null || str === undefined) return '';
+            return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        }
+
+        // =====================================================================
+        // Draggable debug toolbar + keyboard shortcuts
+        // =====================================================================
+        (function() {
+            const toolbar = document.getElementById('debugToolbar');
+            const grip = document.getElementById('debugToolbarDrag');
+            let dragging = false, offsetX = 0, offsetY = 0;
+
+            grip.addEventListener('mousedown', (e) => {
+                dragging = true;
+                const rect = toolbar.getBoundingClientRect();
+                offsetX = e.clientX - rect.left;
+                offsetY = e.clientY - rect.top;
+                toolbar.style.left = rect.left + 'px';
+                toolbar.style.top = rect.top + 'px';
+                toolbar.style.transform = 'none';
+                e.preventDefault();
+            });
+            document.addEventListener('mousemove', (e) => {
+                if (!dragging) return;
+                toolbar.style.left = (e.clientX - offsetX) + 'px';
+                toolbar.style.top = (e.clientY - offsetY) + 'px';
+            });
+            document.addEventListener('mouseup', () => { dragging = false; });
+
+            document.addEventListener('keydown', (e) => {
+                if (!debugActive) return;
+                if (e.key === 'F11') { e.preventDefault(); sendDebugCommand({ cmd: 'step-into' }); }
+                else if (e.key === 'F10') { e.preventDefault(); sendDebugCommand({ cmd: 'step-over' }); }
+            });
+        })();
+
+        window.addEventListener('beforeunload', () => {
+            if (debugSessionId) navigator.sendBeacon('/debug/stop', JSON.stringify({ session_id: debugSessionId }));
+        });
+    </script>
+    <style>
+        .debug-highlight-line { background: #fffbdd !important; }
+        .debug-history-line { background: #f1f8ff !important; cursor: pointer; }
+        .debug-history-line:hover { background: #dbedff !important; }
+    </style>
+</body>
+</html>

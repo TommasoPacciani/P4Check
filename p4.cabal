@@ -1,0 +1,878 @@
+cabal-version:      3.0
+name:               p4
+version:            0.1.0.0
+license:            BSD-3-Clause
+license-file:       LICENSE
+author:             Tommaso Pacciani
+build-type:         Simple
+data-dir:           src/P4
+data-files:         p4_include/*.p4
+                  , p4_include/bmv2/*.p4
+                  , p4_include/dpdk/*.p4
+                  , p4_include/v1model/*.p4
+                  , p4_include/tc/*.p4
+
+
+common base
+  default-language:   GHC2024
+  build-depends:      base >= 4.14 && < 5
+  ghc-options:
+    -Wall
+    -Wcompat
+    -Widentities
+    -Wincomplete-record-updates
+    -Wincomplete-uni-patterns
+    -Wpartial-fields
+    -Wredundant-constraints
+    -Wmissing-home-modules
+    -Wno-missing-export-lists
+
+common exe-common
+  import:             base
+  build-depends:      p4, megaparsec, grisette >= 0.13 && <= 0.13.0.1
+  hs-source-dirs:     app
+  other-modules:      Paths_p4
+  autogen-modules:    Paths_p4
+
+library
+  import:           base
+  exposed-modules:
+    , Preprocessor
+    , Parser
+    , Ast
+    , AstTraversal
+--
+    , Specification
+    , STF.Ast
+    , STF.Parser
+    , STF.Runner
+    , STF.TestCommon
+    , P4semantics.Context
+    , P4semantics.Control
+    , P4semantics.Checksum
+    , P4semantics.Env
+    , P4semantics.Expression
+    , P4semantics.Extern
+    , P4semantics.Fresh
+    , P4semantics.Interpreter
+    , P4semantics.Monad
+    , P4semantics.Object
+    , P4semantics.Ops
+    , P4semantics.Packet
+    , P4semantics.Parser
+    , P4semantics.ParserBound
+    , P4semantics.Prepared
+    , P4semantics.Types
+    , P4semantics.Action
+    , P4semantics.BinOp
+    , P4semantics.Cast
+    , P4semantics.Declaration
+    , P4semantics.FieldAccess
+    , P4semantics.HeaderStack
+    , P4semantics.LValue
+    , P4semantics.Statement
+    , P4semantics.Table
+    , P4semantics.Arch.ArchModel
+    , P4semantics.Arch.ArchState
+    , P4semantics.Arch.V1Model
+    , P4semantics.Arch.PSA
+    , P4semantics.Arch.PNA
+    , P4semantics.Arch.UBPF
+    , P4semantics.Arch.EBPF
+    , P4semantics.Arch.XDP
+    , P4semantics.Arch.Tofino
+    , P4semantics.Arch.Select
+    , P4semantics.Arch.Simple
+    , P4semantics.Arch.Core
+    , P4semantics.Stateful
+    , P4semantics.Stateful.Types
+    , P4semantics.Value
+    , P4semantics.Value.Conversion
+    , Util.PP
+    , Util.ParserSetup
+    , P4semantics.ModelExtract
+    , P4semantics.Counterexample
+    , P4semantics.TestGen
+    , P4semantics.DebugRepl
+    , P4semantics.Localization
+    , P4semantics.MVDTrace
+    -- , Network
+  other-modules:
+    , Util.InputConfig
+    , Paths_p4
+  autogen-modules: Paths_p4
+
+  build-depends:    megaparsec
+                  , parser-combinators
+                  , text
+                  , grisette >= 0.13 && <= 0.13.0.1
+                  , containers
+                  , mtl
+                  , unordered-containers
+                  , hashable
+                  , directory
+                  , filepath
+                  , cpphs
+                  , aeson
+                  , bytestring
+                  , ansi-terminal
+                  , random
+                  , temporary
+                  , process
+                  , deepseq
+                  , mvd-temporal
+  hs-source-dirs:   src/P4
+
+library verify
+  import:           base
+  exposed-modules:
+    , BMC.CTL
+    , BMC.Automaton
+    , BMC.Classify
+    , BMC.KInduction
+    , BMC.LTL
+    , BMC.Paper
+    , BMC.Step
+    , GrisetteSafety
+    , Instrument
+    -- , CTL.CTLStar
+    , Temporal.Logic
+    -- , Verify.AbsBDD
+    -- , Verify.BDD.Manager
+    -- , Verify.BDD.RelProd
+    -- , Verify.BDD.SatBuild
+    -- , Verify.BDD.Types
+    -- , Verify.Atom
+    -- , Verify.CTL
+    -- , Verify.CTL.BDD
+    -- , Verify.EventCTL
+    -- , Verify.Finite.Encoding
+    -- , Verify.Finite.Exact
+    -- , Verify.Finite.Profile
+    -- , Verify.Finite.Relation
+    -- , Verify.FiniteCTL
+    -- , Verify.FixedPoint
+    , Recursive
+    -- , Verify.Refinement.FiniteBasis
+    -- , Verify.Refinement.Modal
+    -- , Verify.Solver
+    -- , Verify.SymbolicAbstraction
+    -- , Verify.Transition
+    , Types
+    , Witness
+    , NuXmv.Syntax
+    , NuXmv.Model
+    , NuXmv.Lower
+    , NuXmv.Assemble
+    , NuXmv.Spec
+    , NuXmv.Reduce
+    , NuXmv.Strategy
+    , NuXmv.Decode
+    , NuXmv.Translate
+    , NuXmv.Verify
+    , NuXmv.Adapter
+    -- , Verify.NuXmv.Grisette
+    -- , Verify.NuXmv.GrisetteP4
+    -- , Verify.NuXmv.Compile
+    , NuXmv.Runner
+    , P4TV.P4LTL
+    , P4TV.Translate
+  other-modules:
+      Atom
+    , Solver
+  build-depends:    p4
+                  , megaparsec
+                  , parser-combinators
+                  , text
+                  , grisette >= 0.13 && <= 0.13.0.1
+                  , containers
+                  , mtl
+                  , unordered-containers
+                  , hashable
+                  , directory
+                  , filepath
+                  , cpphs
+                  , aeson
+                  , bytestring
+                  , ansi-terminal
+                  , random
+                  , temporary
+                  , process
+                  , deepseq
+                  , mvd-temporal
+  hs-source-dirs:   src/Verify
+
+--------------------------------------------------------------------------------
+-- p4-core: isolated parallel rebuild on the typed-Core pipeline
+--------------------------------------------------------------------------------
+
+-- | The new, self-contained P4 semantics on the typed-Core pipeline. Isolated:
+-- it owns its own copies of everything it needs and does NOT depend on the `p4`
+-- library. Module layout is fixed in .plans/p4c/plan.md; the milestone ladder is
+-- in .plans/p4c/milestones.md.
+--
+-- NOT green yet. The relocated Core/elaborator/eval modules still import the
+-- substrate by its old `P4semantics.*` names; those are repointed to `Runtime.*`
+-- as the substrate is ported in. Commented modules below are not present yet and
+-- are uncommented as each is ported.
+--
+-- Build / typecheck with:  cabal build p4:p4-core
+library p4-core
+  import:           base
+  visibility:       private
+  hs-source-dirs:   src2/P4
+  exposed-modules:
+    -- stage 1: surface AST (parsed, located, untyped)
+      Surface.Ast
+    , Surface.Preprocessor
+    , Surface.Parser
+    , Surface.LiftInstantiations
+    -- , Surface.Traversal
+    -- stage 2: typed, desugared Core IR
+    , Core
+    -- control-plane program IR (Core extension: table-mutation language)
+    , ControlPlane
+    -- stage 3: elaboration (surface -> Core)
+    , Elaborate
+    , Elaborate.Base
+    , Elaborate.Decl
+    , Elaborate.Stmt
+    , Elaborate.Program
+    , Elaborate.CompileTime
+    , Elaborate.InstanceGraph
+    , Elaborate.Monomorphize
+    , Elaborate.Stateful
+    -- , Elaborate.Env
+    -- stage 4: evaluation (Core -> result)
+    , Eval
+    , Eval.Bind
+    , Eval.Call
+    , Eval.Expr
+    , Eval.LValue
+    , Eval.Parser
+    , Eval.ParserFuel
+    , Eval.Stmt
+    , Eval.Table
+    , Eval.TableShape
+    , Eval.Types
+    , ControlPlane.Run
+    , Driver
+    -- architectures (Core + extern extension grammar)
+    , Arch.ArchState
+    , Arch.Model
+    , Arch.V1Model
+    , Arch.Tofino
+    , Arch.PSA
+    , Arch.PNA
+    , Arch.Bpf
+    -- runtime substrate (ported incrementally; isolated copies)
+    , Runtime.Type
+    , Runtime.Value
+    , Runtime.Value.Conversion
+    , Runtime.BinOp
+    , Runtime.Cast
+    , Runtime.HeaderStack
+    , Runtime.Packet
+    , Runtime.FieldAccess
+    , Runtime.Extern
+    , Runtime.LValue
+    , Runtime.Cell
+    , Runtime.Env
+    , Runtime.Input
+    , Runtime.Context
+    , Runtime.Fresh
+    , Runtime.Monad
+    , Runtime.Ops
+    , Runtime.Numeric
+    , Runtime.ValueOps
+    , Runtime.Checksum
+    , Runtime.Object
+    , Runtime.Target
+    , Runtime.Stateful
+    , Runtime.Stateful.Types
+    , Runtime.Stateful.Instance
+    , Runtime.Stateful.Lane
+    , STF.Ast
+    , STF.Parser
+    , STF.Run
+    , STF.SymbolicRun
+    , STF.TestGen
+    -- verification (k-induction model-checking harness + LTL pipeline foundation)
+    , Verify.KInduction
+    , Verify.Temporal.Logic
+    , Verify.Buchi
+    , Verify.Solver
+    , Verify.Spec
+    , Verify.Instrument
+    , Verify.Trace
+    , Verify.Atom
+    , Verify.WellFormed
+    , Verify.Engine
+    , Verify.Counterexample
+    , Verify.Replay
+    , Verify.DebugExpr
+    , Verify.P4TVP4LTL
+    -- , Util.PP
+  other-modules:    Paths_p4
+  autogen-modules:  Paths_p4
+  build-depends:    containers
+                  , directory
+                  , filepath
+                  , grisette >= 0.13 && <= 0.13.0.1
+                  , megaparsec
+                  , mtl
+                  , parser-combinators
+                  , process
+                  , random
+                  , syb
+                  , temporary
+                  , text
+                  , unordered-containers
+
+--------------------------------------------------------------------------------
+-- Executables
+--------------------------------------------------------------------------------
+
+-- | agent-docs-gen: converts the Haddock --hoogle dump of p4-core into
+-- agent-facing docs (per-module markdown + an always-on steering map). Driven by
+-- the `agent-docs` Makefile target. Depends only on base + directory + filepath.
+executable agent-docs-gen
+  import:           base
+  main-is:          Gen.hs
+  hs-source-dirs:   tooling/haddock-agent
+  build-depends:    directory, filepath
+
+executable nuxmv-smoke
+  import:         exe-common
+  buildable:      True
+  main-is:        NuXmvSmoke.hs
+  other-modules:  PreprocessP4
+  build-depends:  p4:verify, text, megaparsec, filepath, temporary, process
+
+-- | MVD-based CLI TUI debugger
+executable debug
+  import:         exe-common
+  buildable:      True
+  main-is:        DebugNew.hs
+  other-modules:  PreprocessP4
+                , CLI
+                , P4
+                , P4Breakpoint
+  build-depends:  mvd-temporal, optparse-applicative, text, containers, filepath, temporary, process, brick, vty, vty-crossplatform, microlens, mtl
+  ghc-options:    -threaded
+
+executable check-aggregation
+  import:         exe-common
+  buildable:      True
+  main-is:        CheckAggregation.hs
+  other-modules:  PreprocessP4
+  build-depends:  text, containers, filepath, temporary, process
+
+executable verify-arch
+  import:         exe-common
+  buildable:      True
+  main-is:        VerifyArch.hs
+  other-modules:  PreprocessP4
+  build-depends:  p4:verify, time, process, filepath, temporary, text, containers, aeson, bytestring, ansi-terminal, optparse-applicative
+
+executable verify-debug
+  import:         exe-common
+  buildable:      True
+  main-is:        VerifyDebug.hs
+  other-modules:  PreprocessP4
+                , VerifyDebugShared
+  build-depends:  p4:verify, text, containers, optparse-applicative, mvd-temporal, filepath, temporary, process, aeson, bytestring
+
+executable verify-debug-frontend
+  import:         exe-common
+  buildable:      True
+  main-is:        VerifyDebugFrontend.hs
+  other-modules:  PreprocessP4
+                , VerifyDebugShared
+  build-depends:  p4:verify, text, containers, optparse-applicative, mvd-temporal, filepath, temporary, process, aeson, bytestring
+
+
+
+
+
+
+
+-- | nothing
+executable test-symbolic3
+  import:         exe-common
+  main-is:        TestSymbolic3.hs
+  other-modules:  PreprocessP4
+  build-depends:  p4:verify, process, filepath, directory, text, containers, temporary, aeson, bytestring
+
+
+
+-- | nothing
+executable checkWarnings
+  import:         exe-common
+  main-is:        CheckHeaders.hs
+  other-modules:  PreprocessP4
+  build-depends:  containers, process, filepath, temporary, text
+
+
+
+
+
+
+
+
+
+
+
+-- | nothing
+executable stepper-exec
+  import:         exe-common
+  main-is:        StepperExec.hs
+  other-modules:  PreprocessP4
+  build-depends:  filepath, text, temporary, process, optparse-applicative, ansi-terminal, containers, aeson, bytestring, directory
+
+-- | nothing
+executable concrete-runner
+  import:         exe-common
+  main-is:        ConcreteRunner.hs
+  other-modules:  PreprocessP4
+  build-depends:  filepath, text, temporary, process, optparse-applicative, ansi-terminal, containers, aeson, bytestring, directory
+
+executable testgen
+  import:         exe-common
+  main-is:        TestGen.hs
+  other-modules:  PreprocessP4
+  build-depends:  text, containers, filepath, temporary, process
+
+executable roundtrip
+  import:         exe-common
+  main-is:        RoundTrip.hs
+  other-modules:  PreprocessP4
+  build-depends:  text, containers, filepath, temporary, process
+
+executable run-real-concrete
+  import:           base
+  main-is:          RunRealConcrete.hs
+  other-modules:    Runner
+                    ConcreteSuites
+                    RunnerCLICommon
+  hs-source-dirs:   experiments
+  build-depends:    aeson
+                  , ansi-terminal
+                  , bytestring
+                  , containers
+                  , directory
+                  , filepath
+                  , mtl
+                  , optparse-applicative
+                  , process
+                  , time
+                  , unix
+  ghc-options:      -threaded
+
+executable run-p4c2-concrete
+  import:           base
+  main-is:          RunP4c2Concrete.hs
+  other-modules:    Runner
+                    ConcreteSuites
+                    RunnerCLICommon
+  hs-source-dirs:   experiments
+  build-depends:    aeson
+                  , ansi-terminal
+                  , bytestring
+                  , containers
+                  , directory
+                  , filepath
+                  , mtl
+                  , optparse-applicative
+                  , process
+                  , time
+                  , unix
+  ghc-options:      -threaded
+
+executable run-symbolic
+  import:           base
+  main-is:          RunSymbolic.hs
+  other-modules:    Runner
+                    ConcreteSuites
+                    RunnerCLICommon
+  hs-source-dirs:   experiments
+  build-depends:    aeson
+                  , ansi-terminal
+                  , bytestring
+                  , containers
+                  , directory
+                  , filepath
+                  , mtl
+                  , optparse-applicative
+                  , process
+                  , time
+                  , unix
+  ghc-options:      -threaded
+
+
+
+-- --------------------------------------------------------------------------------
+-- -- Test Suites
+-- --------------------------------------------------------------------------------
+
+-- | verify-tests: end-to-end LTL k-induction tests on the p4-core pipeline.
+-- Parses real v1model .p4 (through cpp) + .p4-ltl properties and runs the
+-- verification engine (needs grisette, which the e2e repl cannot see).
+test-suite verify-tests
+  import:           base
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/verify
+  build-depends:    p4:p4-core
+                  , tasty
+                  , tasty-hunit
+                  , megaparsec
+                  , grisette >= 0.13 && <= 0.13.0.1
+                  , directory
+                  , filepath
+  ghc-options:      -threaded
+
+-- | warning-tests: data-driven runtime-warning detection benchmark on the
+-- p4-core pipeline. Each test/warnings2/fixtures/<case>.p4 is run symbolically
+-- and its reachable warnings (invalid-header read, header-stack OOB, array/
+-- register index OOB) are diffed against the sibling <case>.expected set.
+test-suite warning-tests
+  import:           base
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/warnings2
+  build-depends:    p4:p4-core
+                  , tasty
+                  , tasty-hunit
+                  , directory
+                  , filepath
+                  , grisette >= 0.13 && <= 0.13.0.1
+  ghc-options:      -threaded
+
+-- test-suite test-network
+--   import:           base
+--   type:             exitcode-stdio-1.0
+--   main-is:          TestNetwork.hs
+--   hs-source-dirs:   test
+--   build-depends:    p4
+--                   , tasty
+--                   , tasty-hunit
+--                   , aeson
+--                   , bytestring
+--                   , containers
+--                   , text
+
+-- test-suite test-counterexample
+--   import:           base
+--   type:             exitcode-stdio-1.0
+--   main-is:          TestCounterexample.hs
+--   hs-source-dirs:   test
+--   build-depends:    p4
+--                   , tasty
+--                   , tasty-hunit
+--                   , grisette >= 0.13 && <= 0.13.0.1
+
+-- test-suite test-parser
+--   import:           base
+--   type:             exitcode-stdio-1.0
+--   main-is:          TestParser.hs
+--   other-modules:    TestParserArith1
+--                   , TestParserP4cSignatureFailures
+--   hs-source-dirs:   test
+--   build-depends:    p4
+--                   , tasty
+--                   , tasty-hunit
+--                   , containers
+--                   , megaparsec
+
+-- test-suite test-packet-semantics
+--   import:           base
+--   type:             exitcode-stdio-1.0
+--   main-is:          TestPacketSemantics.hs
+--   hs-source-dirs:   test
+--   build-depends:    p4
+--                   , tasty
+--                   , tasty-hunit
+--                   , containers
+--                   , megaparsec
+--                   , grisette >= 0.13 && <= 0.13.0.1
+
+-- test-suite test-boundary-state
+--   import:           base
+--   type:             exitcode-stdio-1.0
+--   main-is:          TestBoundaryState.hs
+--   hs-source-dirs:   test
+--   build-depends:    p4
+--                   , p4:verify
+--                   , tasty
+--                   , tasty-hunit
+--                   , grisette >= 0.13 && <= 0.13.0.1
+
+-- test-suite test-nuxmv
+--   import:           base
+--   type:             exitcode-stdio-1.0
+--   main-is:          TestNuXmv.hs
+--   hs-source-dirs:   test
+--   build-depends:    p4
+--                   , p4:verify
+--                   , tasty
+--                   , tasty-hunit
+--                   , megaparsec
+
+-- test-suite test-bdd
+--   import:           base
+--   type:             exitcode-stdio-1.0
+--   main-is:          TestBDD.hs
+--   hs-source-dirs:   test
+--   build-depends:    p4
+--                   , p4:verify
+--                   , containers
+--                   , tasty
+--                   , tasty-hunit
+
+test-suite preserve-tests
+  import:           base
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/preserve
+  build-depends:    p4:p4-core
+                  , tasty
+                  , tasty-hunit
+                  , temporary
+
+executable testgen2
+  import:           base
+  main-is:          TestGen.hs
+  hs-source-dirs:   app2
+  build-depends:    p4:p4-core
+                  , directory
+                  , filepath
+  ghc-options:      -threaded
+
+-- | MVD-based CLI TUI debugger on the src2 (p4-core) pipeline. Ports the old
+-- `debug` TUI (app/DebugNew.hs) onto p4:p4-core, wired to the verify→replay
+-- expression bridge (Driver.replayTracedPrepared / Verify.DebugExpr.NodeExprEval).
+executable debug2
+  import:           base
+  main-is:          DebugNew.hs
+  hs-source-dirs:   app2
+  other-modules:    CLI
+                  , P4
+                  , P4Breakpoint
+                  , Render
+                  , Session
+  build-depends:    p4:p4-core
+                  , mvd-temporal
+                  , optparse-applicative
+                  , megaparsec
+                  , grisette >= 0.13 && <= 0.13.0.1
+                  , containers
+                  , text
+                  , filepath
+                  , brick
+                  , vty
+                  , vty-crossplatform
+                  , microlens
+  ghc-options:      -threaded
+
+-- | verify-arch2: one-shot JSON verdict on the src2 (p4-core) verify pipeline.
+-- The webapp2 /verify endpoint. Shares app2/{CLI,P4,P4Breakpoint,Render,Session}.
+executable verify-arch2
+  import:           base
+  main-is:          VerifyArch2.hs
+  hs-source-dirs:   app2
+  other-modules:    CLI
+                  , P4
+                  , P4Breakpoint
+                  , Render
+                  , Session
+  build-depends:    p4:p4-core
+                  , mvd-temporal
+                  , optparse-applicative
+                  , megaparsec
+                  , grisette >= 0.13 && <= 0.13.0.1
+                  , containers
+                  , text
+                  , filepath
+                  , aeson
+                  , bytestring
+  ghc-options:      -threaded
+
+-- | verify-debug-frontend2: long-lived JSON-over-stdio process driving the
+-- shared Session core for webapp2's /debug/* endpoints. Shares
+-- app2/{CLI,P4,P4Breakpoint,Render,Session}.
+executable verify-debug-frontend2
+  import:           base
+  main-is:          VerifyDebugFrontend2.hs
+  hs-source-dirs:   app2
+  other-modules:    CLI
+                  , P4
+                  , P4Breakpoint
+                  , Render
+                  , Session
+                  , Frontend
+                  , ReplSyntax
+                  , Wire
+  build-depends:    p4:p4-core
+                  , mvd-temporal
+                  , optparse-applicative
+                  , megaparsec
+                  , grisette >= 0.13 && <= 0.13.0.1
+                  , containers
+                  , text
+                  , filepath
+                  , aeson
+                  , bytestring
+  ghc-options:      -threaded
+
+test-suite testgen-tests
+  import:           base
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/testgen
+  build-depends:    p4:p4-core
+                  , tasty
+                  , tasty-hunit
+                  , temporary
+  ghc-options:      -threaded
+
+-- | debug2-tests: headless smoke for the src2 MVD TUI debugger port. Reuses the
+-- executable's own modules (app2/{CLI,P4,P4Breakpoint,Render}) via a shared
+-- hs-source-dirs and exercises the load path, Euler-tour, eval bridge, and
+-- breakpoint automaton without a terminal.
+test-suite debug2-tests
+  import:           base
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/debug2
+                    app2
+  other-modules:    CLI
+                  , P4
+                  , P4Breakpoint
+                  , Render
+                  , Session
+                  , Frontend
+                  , ReplSyntax
+                  , Wire
+  build-depends:    p4:p4-core
+                  , tasty
+                  , tasty-hunit
+                  , mvd-temporal
+                  , optparse-applicative
+                  , megaparsec
+                  , grisette >= 0.13 && <= 0.13.0.1
+                  , containers
+                  , text
+                  , filepath
+                  , aeson
+                  , bytestring
+  ghc-options:      -threaded
+
+test-suite e2e-p4c
+  import:           base
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  other-modules:    Corpus
+  hs-source-dirs:   test/p4c
+  build-depends:    p4:p4-core
+                  , tasty
+                  , tasty-hunit
+                  , directory
+                  , filepath
+                  , process
+
+test-suite e2e-own
+  import:           base
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/own
+  build-depends:    p4:p4-core
+                  , tasty
+                  , tasty-hunit
+                  , directory
+                  , filepath
+
+test-suite e2e-petr4
+  import:           base
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/petr4
+  build-depends:    p4:p4-core
+                  , tasty
+                  , tasty-hunit
+                  , directory
+                  , filepath
+
+test-suite e2e-real
+  import:           base
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  other-modules:    RealCorpus
+  hs-source-dirs:   test/real
+  build-depends:    p4:p4-core
+                  , tasty
+                  , tasty-hunit
+                  , directory
+                  , filepath
+                  , process
+
+test-suite elab-tests
+  import:           base
+  type:             exitcode-stdio-1.0
+  main-is:          Main.hs
+  hs-source-dirs:   test/elab
+  build-depends:    p4:p4-core
+                  , tasty
+                  , tasty-hunit
+                  , directory
+                  , filepath
+
+test-suite symbolic-p4c
+  import:           base
+  type:             exitcode-stdio-1.0
+  main-is:          SymbolicMain.hs
+  other-modules:    Corpus
+  hs-source-dirs:   test/p4c
+  build-depends:    p4:p4-core
+                  , tasty
+                  , tasty-hunit
+                  , directory
+                  , filepath
+                  , process
+                  , grisette >= 0.13 && <= 0.13.0.1
+
+test-suite lint
+  import:           base
+  type:             exitcode-stdio-1.0
+  main-is:          Lint.hs
+  hs-source-dirs:
+    test
+    app
+    experiments
+    src
+  build-depends:
+      haskell-skills
+    , p4
+    , aeson
+    , ansi-terminal
+    , bytestring
+    , containers
+    , cpphs
+    , deepseq
+    , directory
+    , filepath
+    , grisette >= 0.13 && <= 0.13.0.1
+    , hashable
+    , megaparsec
+    , mtl
+    , optparse-applicative
+    , parser-combinators
+    , unordered-containers
+    , process
+    , random
+    , tasty
+    , tasty-hunit
+    , temporary
+    , text
+    , time
+    , unix

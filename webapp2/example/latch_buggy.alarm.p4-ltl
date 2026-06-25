@@ -1,0 +1,1 @@
+G((meta.alarm_state == 1 @ MyIngress.end) -> X(meta.alarm_state == 1 @ MyIngress.end))
