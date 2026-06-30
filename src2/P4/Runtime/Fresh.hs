@@ -28,7 +28,7 @@ import Data.Functor.Identity (Identity(..))
 import Runtime.Value
 import Runtime.Monad
 import Runtime.Env
-import Runtime.Type
+import Foundation.Type
 import Runtime.Context (lookupStaticTypeDecl, currentStaticEnv)
 import Runtime.Target (UndefSite(..), UndefStrategy(..), idUndefined, tmImpl)
 import Runtime.Ops (mkConWordN, mkFreshSymWordNFromIdent, mkSymWordN, toIdent, someBVWidth)

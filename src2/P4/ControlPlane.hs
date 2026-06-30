@@ -17,7 +17,7 @@ import Text.Megaparsec.Pos (initialPos)
 
 import Core (ActionRef, Block, Entry, Expr(..), KeysetPattern, Stmt(..), StmtF(..), ExprF(..), Ann(..))
 import Surface.Ast (Name)
-import Runtime.Type (ExprTy(..))
+import Foundation.Type (ExprTy(..))
 
 -- | The control-plane "architecture" extension: its externs are the table
 -- operations. Add\/Remove\/Modify are the entries-model commands; Havoc (re-choose
@@ -34,6 +34,7 @@ data CPExt
   | CPModify !Name ![KeysetPattern CPExt] !(Maybe (Expr CPExt)) !(ActionRef CPExt)
                                                              -- ^ re-point a matched key (+ priority) to a new action
   | CPSetDefault !Name !(ActionRef CPExt)                    -- ^ set a table's default action (entries model)
+  | CPSetMeter !Name ![Expr CPExt]                           -- ^ set a meter instance's rate/burst parameters
   | CPHavoc  !Name                                           -- ^ re-choose a table's contents arbitrarily
   | CPHavocAll                                               -- ^ re-choose every table's contents arbitrarily (symbolic abstraction)
   | CPAddValueSet    !Name !(KeysetPattern CPExt)            -- ^ install a value_set member (NO semantics yet; S8)

@@ -41,16 +41,16 @@ import           Data.Map.Strict (Map)
 import           Control.Monad.Except (throwError)
 import           Grisette.Unified (EvalModeTag(..))
 import qualified Surface.Ast as P4
-import           Runtime.Type (VType(..), ValType)
+import           Foundation.Type (VType(..), ValType, resolveCPName)
 import           Runtime.Value (Value)
-import           Runtime.Stateful.Types
+import           Foundation.Stateful
                    ( Carrier(..), CounterRepr(..), MeterMode, Indexing(..)
                    , StatefulKind(..), statefulSchemaId
-                   , lanesOfType, keyWidthForSize )
+                   , lanesOfType, keyWidthForSize, meterCellType )
 import           Runtime.Stateful.Instance (ExternInstance(..), CellShape(..))
 import           Runtime.Env (ExternType)
 import           Elaborate (ElabBase, TypeError(..), TypeScope(..), BindingTime(..), requireVal, ensureGround)
-import           Elaborate.Decl (resolveType, tsLeafEnv, tsCtkInt)
+import           Elaborate.Decl (resolveType, tsLeafEnv, tsCtkInt, readObjectAnnotations)
 import           Elaborate.CompileTime (foldExpr)
 
 --------------------------------------------------------------------------------
@@ -132,13 +132,14 @@ buildCounterCarrier instN size = Carrier
   , cLanes    = []
   }
 
--- | Build an indexed meter's 'Carrier' (lane-less).
+-- | Build an indexed meter's 'Carrier' (lane-ful: the cell is the colour-marker
+-- bucket state, seeded/read through the shared struct cell path).
 buildMeterCarrier :: P4.Name -> Integer -> Carrier
 buildMeterCarrier instN size = Carrier
   { cId       = statefulSchemaId StatefulMeter instN
   , cKeyWidth = keyWidthForSize size
-  , cElemType = Nothing
-  , cLanes    = []
+  , cElemType = Just meterCellType
+  , cLanes    = either error id (lanesOfType meterCellType)
   }
 
 -- | Build a direct counter's placeholder 'Carrier'. The cell array is
@@ -168,6 +169,21 @@ directMeterCarrierPlaceholder instN = Carrier
 -- Per-shape elaborators (the typical entry points).
 --------------------------------------------------------------------------------
 
+-- | Assemble an 'ExternInstance' from a stateful instantiation: the
+-- kind-specific carrier, type arguments, and cell shape, plus the instance's
+-- identity name and its resolved control-plane name (from its @\@name@).
+externInstance
+  :: P4.Name -> P4.OptAnnotations -> StatefulKind -> Carrier -> [ValType] -> CellShape
+  -> ExternInstance
+externInstance instN anns kind carrier tyArgs shape = ExternInstance
+  { eiCarrier  = carrier
+  , eiKind     = kind
+  , eiName     = instN
+  , eiCPName   = resolveCPName (readObjectAnnotations anns) instN
+  , eiTypeArgs = tyArgs
+  , eiShape    = shape
+  }
+
 -- | Elaborate a @register<T>(size [, initial_value])@ instantiation. Both
 -- v1model's 1-arg form and PSA's 2-arg overload are handled: a missing
 -- second arg yields @RegisterCell size Nothing@; a present one yields
@@ -177,20 +193,14 @@ elabRegisterFromArgs
   -> TypeScope
   -> P4.Declaration
   -> ElabBase ExternInstance
-elabRegisterFromArgs _ets sc (P4.Instantiation _ tref args instN _) = do
+elabRegisterFromArgs _ets sc (P4.Instantiation anns tref args instN _) = do
   elemTy <- registerElemType sc instN tref
   size   <- readSizeArg sc instN args
   mInit  <- readInitialValueArg sc instN 1 args
   carrier <- case buildRegisterCarrier instN size elemTy of
     Right c -> pure c
     Left e  -> throwError (Unsupported e)
-  pure ExternInstance
-    { eiCarrier  = carrier
-    , eiKind     = StatefulRegister
-    , eiName     = instN
-    , eiTypeArgs = [elemTy]
-    , eiShape    = RegisterCell size mInit
-    }
+  pure (externInstance instN anns StatefulRegister carrier [elemTy] (RegisterCell size mInit))
 elabRegisterFromArgs _ _ _ =
   throwError (Unsupported "elabRegisterFromArgs: expected Instantiation declaration")
 -- @(size, CounterType.MEMBER)@ in arg positions 0 and 1; the arch's enum
@@ -201,17 +211,12 @@ elabCounterEnumStyle
   -> TypeScope
   -> P4.Declaration
   -> ElabBase ExternInstance
-elabCounterEnumStyle reprTable _ets sc (P4.Instantiation _ _ args instN _) = do
+elabCounterEnumStyle reprTable _ets sc (P4.Instantiation anns _ args instN _) = do
   size    <- readSizeArg sc instN args
   enumMem <- readEnumMemberArg instN 1 args
   repr    <- lookupEnum "counter" instN reprTable enumMem
-  pure ExternInstance
-    { eiCarrier  = buildCounterCarrier instN size
-    , eiKind     = StatefulCounter
-    , eiName     = instN
-    , eiTypeArgs = []
-    , eiShape    = CounterCell (Indexed size) repr
-    }
+  pure (externInstance instN anns StatefulCounter (buildCounterCarrier instN size) []
+                       (CounterCell (Indexed size) repr))
 elabCounterEnumStyle _ _ _ _ =
   throwError (Unsupported "elabCounterEnumStyle: expected Instantiation declaration")
 
@@ -222,17 +227,12 @@ elabMeterEnumStyle
   -> TypeScope
   -> P4.Declaration
   -> ElabBase ExternInstance
-elabMeterEnumStyle modeTable _ets sc (P4.Instantiation _ _ args instN _) = do
+elabMeterEnumStyle modeTable _ets sc (P4.Instantiation anns _ args instN _) = do
   size    <- readSizeArg sc instN args
   enumMem <- readEnumMemberArg instN 1 args
   mode    <- lookupEnum "meter" instN modeTable enumMem
-  pure ExternInstance
-    { eiCarrier  = buildMeterCarrier instN size
-    , eiKind     = StatefulMeter
-    , eiName     = instN
-    , eiTypeArgs = []
-    , eiShape    = MeterCell (Indexed size) mode
-    }
+  pure (externInstance instN anns StatefulMeter (buildMeterCarrier instN size) []
+                       (MeterCell (Indexed size) mode))
 elabMeterEnumStyle _ _ _ _ =
   throwError (Unsupported "elabMeterEnumStyle: expected Instantiation declaration")
 
@@ -243,16 +243,11 @@ elabDirectCounterEnumStyle
   :: [(P4.Name, CounterRepr)]
   -> P4.Declaration
   -> ElabBase ExternInstance
-elabDirectCounterEnumStyle reprTable (P4.Instantiation _ _ args instN _) = do
+elabDirectCounterEnumStyle reprTable (P4.Instantiation anns _ args instN _) = do
   enumMem <- readEnumMemberArg instN 0 args
   repr    <- lookupEnum "direct_counter" instN reprTable enumMem
-  pure ExternInstance
-    { eiCarrier  = directCounterCarrierPlaceholder instN
-    , eiKind     = StatefulCounter
-    , eiName     = instN
-    , eiTypeArgs = []
-    , eiShape    = CounterCell Direct repr
-    }
+  pure (externInstance instN anns StatefulCounter (directCounterCarrierPlaceholder instN) []
+                       (CounterCell Direct repr))
 elabDirectCounterEnumStyle _ _ =
   throwError (Unsupported "elabDirectCounterEnumStyle: expected Instantiation declaration")
 
@@ -261,16 +256,11 @@ elabDirectMeterEnumStyle
   :: [(P4.Name, MeterMode)]
   -> P4.Declaration
   -> ElabBase ExternInstance
-elabDirectMeterEnumStyle modeTable (P4.Instantiation _ _ args instN _) = do
+elabDirectMeterEnumStyle modeTable (P4.Instantiation anns _ args instN _) = do
   enumMem <- readEnumMemberArg instN 0 args
   mode    <- lookupEnum "direct_meter" instN modeTable enumMem
-  pure ExternInstance
-    { eiCarrier  = directMeterCarrierPlaceholder instN
-    , eiKind     = StatefulMeter
-    , eiName     = instN
-    , eiTypeArgs = []
-    , eiShape    = MeterCell Direct mode
-    }
+  pure (externInstance instN anns StatefulMeter (directMeterCarrierPlaceholder instN) []
+                       (MeterCell Direct mode))
 elabDirectMeterEnumStyle _ _ =
   throwError (Unsupported "elabDirectMeterEnumStyle: expected Instantiation declaration")
 
@@ -298,14 +288,9 @@ elabCounterRawCount
   -> TypeScope
   -> P4.Declaration
   -> ElabBase ExternInstance
-elabCounterRawCount w sc (P4.Instantiation _ _ args instN _) = do
+elabCounterRawCount w sc (P4.Instantiation anns _ args instN _) = do
   size <- readSizeArg sc instN args
-  pure ExternInstance
-    { eiCarrier  = buildCounterCarrier instN size
-    , eiKind     = StatefulCounter
-    , eiName     = instN
-    , eiTypeArgs = []
-    , eiShape    = CounterCell (Indexed size) (RawCount w)
-    }
+  pure (externInstance instN anns StatefulCounter (buildCounterCarrier instN size) []
+                       (CounterCell (Indexed size) (RawCount w)))
 elabCounterRawCount _ _ _ =
   throwError (Unsupported "elabCounterRawCount: expected Instantiation declaration")

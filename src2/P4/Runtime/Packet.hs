@@ -85,7 +85,7 @@ import Grisette.Unified
 import qualified Grisette.Unified as U
 import Unsafe.Coerce ()
 
-import Runtime.Type
+import Foundation.Type
 import Runtime.Value
 import Runtime.Value.Conversion (intToSomeBV, boolToSomeBV)
 import Runtime.Monad

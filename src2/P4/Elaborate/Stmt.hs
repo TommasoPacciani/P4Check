@@ -10,7 +10,7 @@
 -- nodes:
 --
 --   register.read(dest, idx)         ==>  dest := SRegisterRead schema idx
---   meter.execute_meter(idx, result) ==>  result := SMeterExecute schema idx
+--   meter.execute_meter(idx, result) ==>  result := SMeterExecute schema (Just idx) Nothing
 --   direct_meter.read(result)        ==>  result := SDirectMeterRead schema
 --
 -- (Arch out-param externs like v1model @hash(out,…)@ keep their dest inside the
@@ -33,8 +33,8 @@ import Control.Monad (zipWithM)
 import qualified Data.Map.Strict as Map
 import Data.Void (absurd)
 import qualified Surface.Ast as P4
-import Runtime.Type (VType(..), ValType, OpenVType, ResolvedTy(..), ExprTy(..))
-import Runtime.Stateful.Types (StatefulKind(..))
+import Foundation.Type (VType(..), ValType, OpenVType, ResolvedTy(..), ExprTy(..))
+import Foundation.Stateful (StatefulKind(..))
 import qualified Core as C
 import qualified Core as St
 import qualified Core as S
@@ -311,7 +311,7 @@ liftExpr ctx loc lcall = case P4.locVal lcall of
         idx'    <- synthArg ctx ia
         result' <- synthArg ctx ra
         _       <- requireLValue loc result'
-        pure (S.SAssign result' (val (C.exprType result') (C.EState (St.SMeterExecute sid idx'))))
+        pure (S.SAssign result' (val (C.exprType result') (C.EState (St.SMeterExecute sid (Just idx') Nothing))))
 
   -- everything else is an effectful expression (emit/extract/write/count/table apply/extern/action)
   _ -> S.SExpr <$> inCtx ctx (synth lcall)

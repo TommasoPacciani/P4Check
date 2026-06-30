@@ -15,10 +15,10 @@ import Eval.Types (EvalOps(..), LRef(..))
 import Runtime.Context (currentStaticEnv)
 import Runtime.Env
   ( Callable, CallExit(..), EvalCStep, EvalI, interpError
-  , scAbstractMethods, scCallables )
+  , scObjectInits, odMethods, scCallables )
 import Runtime.Monad (ControlAbort(..), throwControl)
 import Runtime.Object (ObjectId)
-import Runtime.Value (Value)
+import Runtime.Value (Value, Bound(..), Handle(..))
 
 -- | Resolve a callable by name in the current static environment and apply the
 -- copy-in/copy-out calling convention: resolve each argument's storage once,
@@ -47,13 +47,13 @@ invokeCallableWith ops loc name argEs = do
 -- (l-value-once), and 'callWithArgs' applies the @out@/@inout@ writebacks.
 -- Returns the method's result value. Bodies are bound by 'bindAbstractMethods'.
 invokeAbstractWith :: forall mode. EvalCStep mode
-                   => (Callable mode -> [Either (Value mode) (LRef mode)] -> EvalI mode (Value mode))
+                   => (Callable mode -> [Either (Bound mode) (LRef mode)] -> EvalI mode (Value mode))
                    -> ObjectId -> CA.Name
-                   -> [Either (Value mode) (LRef mode)]
+                   -> [Either (Bound mode) (LRef mode)]
                    -> EvalI mode (Value mode)
 invokeAbstractWith runCall oid method args = do
   sc <- currentStaticEnv @mode
-  case lookup oid (scAbstractMethods sc) >>= lookup method of
+  case lookup oid (scObjectInits sc) >>= lookup method . odMethods of
     Nothing     -> interpError ("Eval: no abstract method '" ++ method
                                   ++ "' on object " ++ show oid)
     Just callee -> runCall callee args
@@ -64,10 +64,11 @@ invokeAbstractWith runCall oid method args = do
 -- once. An argument is an assignable l-value iff it bottoms out at a mutable
 -- variable (or the don't-care @_@).
 resolveArgWith :: forall x mode. EvalCStep mode
-               => EvalOps x mode -> C.Expr x -> EvalI mode (Either (Value mode) (LRef mode))
-resolveArgWith ops ae
-  | lvalueRooted ae = Right <$> eoResolveLValue ops ae
-  | otherwise       = Left  <$> eoExpr ops ae
+               => EvalOps x mode -> C.Expr x -> EvalI mode (Either (Bound mode) (LRef mode))
+resolveArgWith ops ae@(C.Expr _ node)
+  | C.EPacket role <- node = pure (Left (BHandle (HPacket role)))  -- a packet handle, never a value
+  | lvalueRooted ae        = Right <$> eoResolveLValue ops ae
+  | otherwise              = Left . BVal <$> eoExpr ops ae
   where
     lvalueRooted (C.Expr _ n) = case n of
       C.EName (C.BVar _) -> True
@@ -88,7 +89,7 @@ callWithArgsWith :: forall mode. EvalCStep mode
                  => (LRef mode -> EvalI mode (Value mode))
                  -> (LRef mode -> Value mode -> EvalI mode ())
                  -> Callable mode
-                 -> [Either (Value mode) (LRef mode)] -> EvalI mode (Value mode)
+                 -> [Either (Bound mode) (LRef mode)] -> EvalI mode (Value mode)
 callWithArgsWith readRef writeRef callee args = do
   argVals     <- mapM copyIn args
   (exit, wbs) <- callee argVals
@@ -98,8 +99,8 @@ callWithArgsWith readRef writeRef callee args = do
     Exited     -> throwControl AbortExit
     Rejected e -> throwControl (AbortReject e)
   where
-    copyIn :: Either (Value mode) (LRef mode) -> EvalI mode (Value mode)
-    copyIn  = either mrgReturn readRef
-    copyOut :: Either (Value mode) (LRef mode) -> Value mode -> EvalI mode ()
+    copyIn :: Either (Bound mode) (LRef mode) -> EvalI mode (Bound mode)
+    copyIn  = either mrgReturn (fmap BVal . readRef)
+    copyOut :: Either (Bound mode) (LRef mode) -> Value mode -> EvalI mode ()
     copyOut (Right r) v = writeRef r v
     copyOut (Left _)  _ = interpError "Eval: copy-out to a non-l-value argument"

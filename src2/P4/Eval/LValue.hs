@@ -36,9 +36,9 @@ import Runtime.Ops (someBVWidth)
 import Runtime.Stateful
   ( appendStatefulWrite, readStatefulObject, statefulIndexInBounds )
 import Runtime.Stateful.Lane (StatefulObject)
-import Runtime.Stateful.Types (Carrier, cElemType)
+import Foundation.Stateful (Carrier, cElemType)
 import Runtime.Target (UndefSite(..))
-import Runtime.Type (P4Error(..), VType(..), ValType)
+import Foundation.Type (P4Error(..), VType(..), ValType)
 import Runtime.Value (Value(..))
 import Runtime.Value.Conversion (vBitsToSymInteger)
 

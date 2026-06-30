@@ -56,10 +56,10 @@ import           Data.Proxy (Proxy(..))
 import           Data.Set (Set)
 import qualified Data.Set as Set
 import qualified Surface.Ast as P4
-import           Runtime.Type
-  ( VType(..), BType(..), TArg(..), ValType, OpenVType, OpenBType
+import           Foundation.Type
+  ( VType(..), BType(..), PacketRole(..), TArg(..), ValType, OpenVType, OpenBType
   , TyVar(..), substVar, Purity(..), ObjectAnnotations(..) )
-import           Runtime.Stateful.Types
+import           Foundation.Stateful
   ( StatefulSchemaId, StatefulKind(..), statefulSchemaId
   , Carrier(..)
   , lanesOfType, keyWidthForSize )
@@ -139,19 +139,10 @@ buildEnv (P4.Program _ _ decls) = do
     [ do (hd, targVts) <- objTypeOf scope (P4.locVal tr)
          pure (instN, ObjectDescriptor { odHead = hd, odTypeArgs = targVts, odCtorArgs = args })
     | P4.Instantiation _ tr args instN _ <- topInsts ]
-  let apply = Map.fromList
-        [ (instN, ps)
-        | P4.Instantiation _ tr _ instN _ <- topInsts
-        , Just (_, ps) <- [Map.lookup (typeHead (P4.locVal tr)) ctMap] ]
-      directApply = Map.fromList $
-        [ (n, ps)
-        | P4.ControlDeclaration (P4.ControlTypeDeclaration _ n _ _) [] _ _ <- tops
-        , Just (_, ps) <- [Map.lookup n ctMap] ]
-        ++
-        [ (n, ps)
-        | P4.ParserDeclaration (P4.ParserTypeDeclaration _ n _ _) [] _ _ <- tops
-        , Just (_, ps) <- [Map.lookup n ctMap] ]
-      ctor = Map.fromList
+  apply <- fmap (Map.fromList . catMaybes) $ sequence
+    [ fmap ((,) instN) <$> applySigFor ctMap scope (P4.locVal tr)
+    | P4.Instantiation _ tr _ instN _ <- topInsts ]
+  let ctor = Map.fromList
         [ (instN, ps)
         | P4.Instantiation _ tr _ instN _ <- flat
         , Just ps <- [Map.lookup (typeHead (P4.locVal tr)) ctorMap] ]
@@ -166,7 +157,7 @@ buildEnv (P4.Program _ _ decls) = do
         [ (n, td) | P4.Declaration_TypeDeclaration td <- tops, Just n <- [tdName td] ]
   pure GlobalEnv
     { geTypes = types, geTypeParams = typeParams, geConsts = consts, geFuns = funs
-    , geApply = apply, geDirectApply = directApply, geApplyTypes = ctMap, geCtor = ctor, geCtorSig = ctorMap, gePackageSig = packageSig, geConstructable = constructable, geState = state, geObjectInfo = objectInfo
+    , geApply = apply, geApplyTypes = ctMap, geCtor = ctor, geCtorSig = ctorMap, gePackageSig = packageSig, geConstructable = constructable, geState = state, geObjectInfo = objectInfo
     , geErrors = errors, geEnumMem = enumMem, geTables = tables, geExternInstances = externInstances
     , geExternTypes = externTypes, geExternFns = externFns, geTypeDecls = typeDecls
     , geSnapSeeds = Map.empty }
@@ -185,18 +176,17 @@ buildEnv (P4.Program _ _ decls) = do
       P4.PackageTypeDeclaration _ n _ _ -> Just n
       _                                 -> Nothing
     -- The names a top-level declaration introduces as a constructable type
-    -- (parser / control / package / extern) — the heads whose inline application
-    -- denotes a nameless instantiation (§18.2). Mirrors the surface detection.
+    -- (parser / control DEFINITION, package, or extern) — the heads whose
+    -- inline application denotes a nameless instantiation (§18.2). A bare
+    -- control/parser TYPE declaration (a prototype with no body) is an interface
+    -- type, usable only as a package-constructor-parameter type; it is NOT
+    -- instantiable, so it is deliberately excluded.
     constructableHeads d = case d of
       P4.ParserDeclaration  (P4.ParserTypeDeclaration  _ n _ _) _ _ _ -> [n]
       P4.ControlDeclaration (P4.ControlTypeDeclaration _ n _ _) _ _ _ -> [n]
       P4.ExternObjectDeclaration _ n _ _                              -> [n]
       P4.ExternForwardDeclaration _ n                                 -> [n]
-      P4.Declaration_TypeDeclaration td -> case td of
-        P4.PackageTypeDeclaration _ n _ _                                             -> [n]
-        P4.TypeDeclaration_ControlTypeDeclaration (P4.ControlTypeDeclaration _ n _ _) -> [n]
-        P4.TypeDeclaration_ParserTypeDeclaration (P4.ParserTypeDeclaration _ n _ _)   -> [n]
-        _                                                                             -> []
+      P4.Declaration_TypeDeclaration (P4.PackageTypeDeclaration _ n _ _) -> [n]
       _ -> []
 
 -- | Extend Γ by binding a parameter list as locals — used when entering a
@@ -256,7 +246,8 @@ resolveType sc = \case
   P4.BaseType bt -> resolveBase bt
   P4.TypeName (P4.NameRef absolute n)
     | n == "error"                        -> pure (RVal TError)    -- built-in first-class error type
-    | n == "packet_in" || n == "packet_out" -> pure (RBlk (BExtern n [])) -- built-in core.p4 extern objects
+    | n == "packet_in"                    -> pure (RBlk (BPacket PacketIn))  -- built-in core.p4 packet objects (§7.2.1)
+    | n == "packet_out"                   -> pure (RBlk (BPacket PacketOut))
     | n == "string"                       -> pure (RVal TString)   -- built-in string type
     | n == "_"                            -> pure (RVal (TVar (TyVar "_"))) -- §7.2.8 don't-care type arg: an anonymous hole inferred at use (e.g. tna @Hash<_>@, @Register<_, _>@)
     | not absolute
@@ -578,6 +569,21 @@ objTypeOf sc = \case
   P4.TypeName (P4.NameRef _ n)              -> pure (n, [])
   tr                         -> pure (typeHead tr, [])
 
+-- | The @apply@ parameter signature of a control/parser instance, specialized to
+-- the instance's type arguments. 'geApplyTypes' stores the signature with the
+-- type's parameters as placeholders ('TVar'), so a generic instance @C<...>@
+-- must substitute its resolved type arguments before the params can be
+-- type-checked at an apply site. An instance whose head is not a control/parser
+-- type (an extern, a package) has no apply signature -> 'Nothing'.
+applySigFor :: MonadError TypeError m
+            => Map P4.Name ([P4.Name], [Param]) -> TypeScope -> P4.TypeRef -> m (Maybe [Param])
+applySigFor applyTypes sc tr = case Map.lookup (typeHead tr) applyTypes of
+  Nothing        -> pure Nothing
+  Just (tps, ps) -> do
+    (_, targVts) <- objTypeOf sc tr
+    let sub = Map.fromList (zip (map TyVar tps) targVts)
+    pure (Just [ p { pType = substVar sub (pType p) } | p <- ps ])
+
 -- | Element type of a stateful object: the first type argument (e.g.
 -- @register<T>@ -> @Just T@); an object without a value-type argument
 -- (v1model counter/meter) -> 'Nothing'.
@@ -626,11 +632,10 @@ blockEnvFor ge scope locals = do
                   vt <- ensureGround (P4.locPos tr) =<< requireVal (P4.locPos tr) rt
                   pure (n, RBlk (BSet (fmap absurd vt)))
              | P4.ValueSetDeclaration _ tr _ n <- locals ]
-  let apply = Map.fromList
-        [ (instN, ps)
-        | P4.Instantiation _ tr _ instN _ <- locals
-        , Just (_, ps) <- [Map.lookup (typeHead (P4.locVal tr)) (geApplyTypes ge)] ]
-      tables = collectTables locals
+  apply <- fmap (Map.fromList . catMaybes) $ sequence
+             [ fmap ((,) instN) <$> applySigFor (geApplyTypes ge) scope (P4.locVal tr)
+             | P4.Instantiation _ tr _ instN _ <- locals ]
+  let tables = collectTables locals
   pure BlockEnv { beState = state, beFuns = funs, beApply = apply
                 , beObjects = objs, beTables = tables, beValueSets = vsets }
 

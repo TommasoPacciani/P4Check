@@ -25,7 +25,7 @@ import Runtime.Env
   ( EvalCStep, EvalI, addVar, interpError, storeSnapshot, withScope )
 import Runtime.Fresh (defaultValueFromType)
 import Runtime.Monad (ControlAbort(..), StepLabel(..), catchControl, mrgModify', throwControl, traceNodeLabeled)
-import Runtime.Type (ExprTy(..), ValType)
+import Foundation.Type (ExprTy(..), ValType)
 import Runtime.Value (Value(..))
 import Runtime.Value.Conversion (requireConcreteInteger)
 

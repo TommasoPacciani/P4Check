@@ -45,7 +45,7 @@ import GHC.TypeNats (KnownNat, Nat, sameNat, type (<=))
 import Grisette
 import qualified Grisette.Unified as U
 
-import Runtime.Stateful.Types (LaneId)
+import Foundation.Stateful (LaneId)
 
 -- | The per-lane array carrier: a register lane is an array from a @w@-bit index
 -- key to the lane's scalar value, where @w@ is the key width for the register

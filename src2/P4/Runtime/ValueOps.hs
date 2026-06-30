@@ -44,9 +44,10 @@ import Grisette hiding ((.==), (./=), width)
 import Grisette.Unified
 import qualified Grisette.Unified as U
 import Runtime.Monad (EvalModeFull)
-import Runtime.Type
+import Foundation.Type
 import Runtime.Value
 import Runtime.Ops
+import Runtime.Value.Conversion (intToSomeBV, someBVToInteger)
 import Runtime.Numeric (widenToMatch)
 import qualified Surface.Ast as P4
 
@@ -133,6 +134,9 @@ castValue throw val targetType = case (val, targetType) of
       else if srcWidth < tgtWidth
         then mrgReturn $ VInt d tgtWidth srcVal  -- Sign extension: value already represents signed, just widen
         else mrgReturn $ VInt d tgtWidth (wrapSignedG @mode tgtWidth srcVal)  -- Truncation: wrap to target width
+
+  (_, TEnum _ _ (Just underlying)) ->
+    castValue throw val underlying
 
   -- Same type, no cast needed
   _ | typeMatches val targetType -> mrgReturn val
@@ -326,27 +330,6 @@ binOp throw op left right = restampDef <$> case (op, left, right) of
     let (a', b') = widenToMatch a b
     in mrgReturn $ VBits (toSym True) (xor a' b')
 
-  -- Mixed bitvector/bool bitwise ops: cast bool to same-width bitvector then apply.
-  -- Arises from P4 precedence: `x & (a != b)` where `!=` binds tighter than `&`.
-  (P4.BAnd, VBits d bits, VBool _ b) -> do
-    rhs <- castValue throw (VBool (toSym True) b) (TBits (fromIntegral (someBVWidth bits)))
-    binOp throw P4.BAnd (VBits d bits) rhs
-  (P4.BAnd, VBool _ b, VBits d bits) -> do
-    lhs <- castValue throw (VBool (toSym True) b) (TBits (fromIntegral (someBVWidth bits)))
-    binOp throw P4.BAnd lhs (VBits d bits)
-  (P4.BOr, VBits d bits, VBool _ b) -> do
-    rhs <- castValue throw (VBool (toSym True) b) (TBits (fromIntegral (someBVWidth bits)))
-    binOp throw P4.BOr (VBits d bits) rhs
-  (P4.BOr, VBool _ b, VBits d bits) -> do
-    lhs <- castValue throw (VBool (toSym True) b) (TBits (fromIntegral (someBVWidth bits)))
-    binOp throw P4.BOr lhs (VBits d bits)
-  (P4.BXor, VBits d bits, VBool _ b) -> do
-    rhs <- castValue throw (VBool (toSym True) b) (TBits (fromIntegral (someBVWidth bits)))
-    binOp throw P4.BXor (VBits d bits) rhs
-  (P4.BXor, VBool _ b, VBits d bits) -> do
-    lhs <- castValue throw (VBool (toSym True) b) (TBits (fromIntegral (someBVWidth bits)))
-    binOp throw P4.BXor lhs (VBits d bits)
-
   -- Bitvector comparisons (mode-agnostic via Grisette Unified SymEq/SymOrd).
   -- When widths differ, zero-extend the narrower operand first (P4 implicit cast)
   (P4.Eq, VBits _ a, VBits _ b) ->
@@ -420,9 +403,19 @@ binOp throw op left right = restampDef <$> case (op, left, right) of
   (P4.ShiftLeft, lhs, rhs) ->
     kThrow throw $ "evalBinOp: unsupported ShiftLeft types: left=" ++ showValueType lhs ++ " right=" ++ showValueType rhs
 
-  -- Concatenation: high ++ low
+  -- Concatenation: high ++ low. P4 result signedness follows the left operand.
   (P4.Concat, VBits d1 bv1, VBits d2 bv2) ->
     mrgReturn $ VBits (d1 .&& d2) (bvConcat bv1 bv2)
+  (P4.Concat, VBits d1 bv1, VInt d2 w2 i2) ->
+    mrgReturn $ VBits (d1 .&& d2) (bvConcat bv1 (intToSomeBV @mode w2 i2))
+  (P4.Concat, VInt d1 w1 i1, VBits d2 bv2) -> do
+    let bits  = bvConcat (intToSomeBV @mode w1 i1) bv2
+        width = toInteger (someBVWidth bits)
+    mrgReturn $ VInt (d1 .&& d2) width (wrapSignedG @mode width (someBVToInteger @mode bits))
+  (P4.Concat, VInt d1 w1 i1, VInt d2 w2 i2) -> do
+    let width = w1 + w2
+        bits  = bvConcat (intToSomeBV @mode w1 i1) (intToSomeBV @mode w2 i2)
+    mrgReturn $ VInt (d1 .&& d2) width (wrapSignedG @mode width (someBVToInteger @mode bits))
 
   -- Member should not reach here
   (P4.Member, _, _) ->

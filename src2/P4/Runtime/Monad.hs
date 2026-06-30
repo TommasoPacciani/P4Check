@@ -87,8 +87,8 @@ import qualified Grisette.Lib.Control.Monad.State.Class as GState
 import qualified Grisette.Unified as U
 
 import qualified Surface.Ast as P4
-import Runtime.Type (Error, InterpError(..), P4Error)
-import Runtime.Value ( Value)
+import Foundation.Type (Error, InterpError(..), P4Error)
+import Runtime.Value ( Value, Bound)
 
 --------------------------------------------------------------------------------
 -- Diagnostic Types
@@ -285,6 +285,7 @@ type EvalMode mode =
   , StatefulFunMode mode
   , TraceMode mode
   , Mergeable (Value mode)
+  , Mergeable (Bound mode)
   , Mergeable (Warnings mode)
   , Mergeable (Logs mode)
   )

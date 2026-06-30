@@ -365,11 +365,34 @@ assignmentOrMethodCallStatement =
 assignmentOrMethodCallStatementWithoutSemicolon :: Parser Statement
 assignmentOrMethodCallStatementWithoutSemicolon =
     choice
-      [ try $ Assign <$> postfixExpression <*> (s "=" *> expression)
+      [ try genericDirectApply
+      , try $ Assign <$> postfixExpression <*> (s "=" *> expression)
       , try $ LiftExpression <$> assignWithOperation
       , LiftExpression <$> expression
       ]
     <?> "assignmentOrMethodCallStatementWithoutSemicolon"
+
+-- | A generic direct type invocation @T<targs>.apply(args)@ (§sec-direct-invocation,
+-- grammar @directApplication@ second production). A specialized type name is not
+-- a general expression, so the ordinary postfix parser cannot produce it; it is
+-- recognized here and carried as a 'SpecializedName' receiver, which
+-- 'desugarDirectInvocations' rewrites into a synthetic specialized instantiation.
+-- The exact @name "<" typeArgumentList ">" "." apply "("@ shape (at least one
+-- type argument, the @apply@ member, an open paren) is required, so the @try@
+-- never shadows a relational expression such as @a < b@.
+genericDirectApply :: Parser Statement
+genericDirectApply = do
+  pos   <- getSourcePos
+  ident <- prefixedNonTypeName
+  targs <- between (symbol "<") (symbol ">") (locatedTypeArgument `sepBy1` symbol ",")
+  _     <- memberAccessDot
+  mpos  <- getSourcePos
+  _     <- s "apply"
+  args  <- between (symbol "(") (symbol ")") (argument `sepBy` symbol ",")
+  let recv   = Located pos (SpecializedName ident targs)
+      member = Located mpos (NameUsage (NameRef False "apply"))
+      callee = Located pos (BinaryOperation Member recv member)
+  pure (LiftExpression (Located pos (Call callee [] args)))
 
 transitionStatement :: Parser TransitionStatement
 transitionStatement = (choice [
@@ -889,15 +912,15 @@ binaryOperators =
   , [ binary "++" (b Concat) ]                    -- Concatenation
   , [ binary "<<" (b ShiftLeft)                   -- Shifts
     , binary ">>" (b ShiftRight) ]
+  , [ singleCharOp '&' '&' (b BAnd) ]             -- Bitwise AND (not &&)
+  , [ binary "^"  (b BXor) ]                      -- Bitwise XOR
+  , [ singleCharOp '|' '|' (b BOr ) ]             -- Bitwise OR (not ||)
   , [ binary ">=" (b GEQ )          -- Comparisons
     , binary "<=" (b LEQ )
     , binary ">" (b GE )
     , binary "<" (b LE )]
   , [ binary "==" (b Eq )           -- Equality
     , binary "!=" (b NEQ) ]
-  , [ singleCharOp '&' '&' (b BAnd) ]             -- Bitwise AND (not &&)
-  , [ binary "^"  (b BXor) ]                      -- Bitwise XOR
-  , [ singleCharOp '|' '|' (b BOr ) ]             -- Bitwise OR (not ||)
   , [ Control.Monad.Combinators.Expr.InfixL (lift2 (b And) <$ try (lexeme (string "&&" <* notFollowedBy (char '&')))) ]  -- Logical AND (not &&&)
   , [ binary "||" (b Or ) ]                       -- Logical OR (lowest)
   ] where b = BinaryOperation
@@ -912,12 +935,12 @@ binaryOperatorsNoLogical =
     , additiveOp '+' "+:" (b Plus), additiveOp '-' ":" (b Minus) ]
   , [ binary "++" (b Concat) ]
   , [ binary "<<" (b ShiftLeft), binary ">>" (b ShiftRight) ]
-  , [ binary ">=" (b GEQ ), binary "<=" (b LEQ )
-    , binary ">" (b GE ), binary "<" (b LE )]
-  , [ binary "==" (b Eq ), binary "!=" (b NEQ) ]
   , [ singleCharOp '&' '&' (b BAnd) ]
   , [ binary "^"  (b BXor) ]
   , [ singleCharOp '|' '|' (b BOr ) ]
+  , [ binary ">=" (b GEQ ), binary "<=" (b LEQ )
+    , binary ">" (b GE ), binary "<" (b LE )]
+  , [ binary "==" (b Eq ), binary "!=" (b NEQ) ]
   -- NO && and || here - those are spec-level operators
   ] where b = BinaryOperation
 

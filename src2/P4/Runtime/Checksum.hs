@@ -192,6 +192,8 @@ hashBitsByAlgo algo dataVal = case algo of
                       "crc32_custom: concrete custom-polynomial CRC is not modeled"
   "crc16_custom" -> opaqueBits (Proxy @16) "crc16_custom"
                       "crc16_custom: concrete custom-polynomial CRC is not modeled"
+  "lookup3"      -> opaqueBits (Proxy @32) "lookup3"
+                      "lookup3: host-defined uBPF VM hash (ubpf_hash helper); no canonical concrete value"
   "random"       -> interpError "hash: HashAlgorithm.random is not yet implemented"
   other          -> interpError ("hash: unsupported algorithm " ++ other)
   where

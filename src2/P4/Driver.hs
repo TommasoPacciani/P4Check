@@ -23,11 +23,17 @@ module Driver
   , stepPacket
   , PreparedP4(..)
   , prepareP4
+  , prepareP4At
   , seedAndAssume
   , RunP4Error(..)
   , Elaborated(..)
   , elaborateP4
   , elaborateP4With
+  , elaborateP4At
+  , resolveRung
+  , requireRung
+  , Rung(..)
+  , RungChoice(..)
   , compileBinder
   , runP4
   , stepP4Traced
@@ -41,7 +47,7 @@ import Data.Void (Void)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import qualified Grisette.Unified as U
-import Grisette (Identifier(baseIdent), SExpr(Atom, List, NumberAtom), withMetadata, localIdentifier, mrgReturn, ssym, ssymBV, identifier, con)
+import Grisette (Identifier(baseIdent), SExpr(Atom, List, NumberAtom), withMetadata, localIdentifier, mrgReturn, ssym, ssymBV, identifier, con, toSym)
 
 import qualified Surface.Ast as P4
 import qualified Core as D
@@ -61,17 +67,17 @@ import Elaborate.Program (elabProgram)
 import Elaborate.Decl (GlobalEnv(..))
 import Elaborate.InstanceGraph (evalInstanceGraph)
 import Elaborate.Monomorphize (MonoProgram(..), monomorphize)
-import Verify.DebugExpr (NodeExprEval, nodeExprAction)
+import Driver.DebugExpr (NodeExprEval, nodeExprAction)
 import Runtime.Env
   ( EvalI, EvalCStep
   , StaticContext(..), EvalContext(..), ObjectGraph(..), PersistentState(..)
   , RuntimeState(..), RunConfig(..), CPInputModel(..), cpiTables
   , Lookup(..), AssocMap
   , emptyConfig, interpError, addVar )
-import Runtime.Type (Error, VType(..), ExprTy(..), ValType, InterpError(AssumptionViolated))
+import Foundation.Type (Error, VType(..), ExprTy(..), ValType, InterpError(AssumptionViolated))
 import Runtime.Value (Value(..))
 import Runtime.Cell (valueToCell)
-import Runtime.Input (PacketInput(..), RunInput(..), SeedMode(..), seedPersistentState)
+import Eval.Input (PacketInput(..), RunInput(..), SeedMode(..), seedPersistentState)
 import Runtime.Monad
   ( askEvalContext, localEvalContext, get, put
   , runIWithContext, runIWithContextAndTrace, Warnings, Logs, mrgModify', throwRealError
@@ -79,11 +85,11 @@ import Runtime.Monad
 import Runtime.Ops (toIdent)
 import Runtime.Value (OutCopy, liftConcrete)
 import Runtime.Stateful (constantStatefulObject, undefinedStatefulObject, freshStatefulObject, RegisterInitPolicy(..))
-import Runtime.Target (targetFor, archOfTarget, architectureOf, TargetModel, tmChoice, tmImpl, idRegisterInit)
+import Runtime.Target (targetFor, archOfTarget, architectureOf, TargetModel, tmChoice, tmImpl, idRegisterInit, Rung(..), RungChoice(..), rungOf)
 import Runtime.Stateful.Lane (StatefulObject)
 import Runtime.Stateful.Instance (ExternInstance(..), CellShape(..))
-import Runtime.Stateful.Types
-  ( Carrier(..), Indexing(..), counterReprType, keyWidthForSize, lanesOfType )
+import Foundation.Stateful
+  ( Carrier(..), Indexing(..), counterReprType, keyWidthForSize, lanesOfType, meterCellType )
 import Runtime.Fresh (defaultValueFromType)
 import Eval.ParserFuel (deparserEmitBound)
 
@@ -119,9 +125,9 @@ buildStaticContext tm ge (D.Program arch tgt _) mono =
     , scExternDispatch       = Nothing
     , scAfterExtract         = Nothing
     , scCallables            = bsCallables bound
-    , scAbstractMethods      = bindAbstractMethods bound (mpAbstractMethods mono)
+    , scObjectInits          = bindAbstractMethods bound (mpAbstractMethods mono)
     , scTables               = bsTables bound
-    , scValueSets            = [ (n, (cols, sz)) | D.DValueSet _ n cols sz <- mpDecls mono ]
+    , scValueSets            = [ (n, (cols, sz)) | D.DValueSet _ n _ cols sz <- mpDecls mono ]
     , scStages               = mpStages mono
     }
   where
@@ -145,7 +151,7 @@ instantiate = do
 -- each seedable extern instance's storage carrier (§3) and append one object
 -- built by @build@, writing straight into the run config (as 'instantiate' did).
 -- Meters are not modeled (plan §8) and are skipped. The @build@ object-builder
--- is the per-'Runtime.Input.SeedMode' instance: 'seedInitial' for the defined
+-- is the per-'Eval.Input.SeedMode' instance: 'seedInitial' for the defined
 -- device-start seed, 'seedFresh' for the arbitrary k-induction Step seed.
 populatePersistent
   :: forall mode. EvalCStep mode
@@ -184,7 +190,11 @@ populatePersistent build = do
                 -> AssocMap String (String, Maybe Integer)
                 -> ExternInstance -> EvalI mode (Maybe Carrier)
     dimensioned model owners ei = case eiShape ei of
-      MeterCell{}      -> pure Nothing
+      MeterCell ixg _ -> case ixg of
+        Indexed n -> do
+          lanes <- either (interpError . ("instantiate: " ++)) pure (lanesOfType meterCellType)
+          pure (Just ((eiCarrier ei) { cKeyWidth = keyWidthForSize n, cElemType = Just meterCellType, cLanes = lanes }))
+        Direct    -> pure Nothing            -- direct meter cells ride the entry (Slice 3)
       RegisterCell _ _ -> pure (Just (eiCarrier ei))
       CounterCell ixg repr -> do
         let t = counterReprType repr
@@ -234,7 +244,7 @@ seedInitial tm ei storage = case eiShape ei of
         "instantiate: architecture declares no register-init policy, \
         \but a register needs seeding"
   CounterCell _ _ -> elemTypeOf storage >>= defaultValueFromType @mode "" >>= seedConstant
-  MeterCell{}     -> interpError "instantiate: meter has no seedable object"
+  MeterCell _ _   -> elemTypeOf storage >>= defaultValueFromType @mode "" >>= seedConstant
   where
     seedConstant :: Value mode -> EvalI mode (StatefulObject mode)
     seedConstant v = either (interpError . ("instantiate: " ++)) pure
@@ -351,6 +361,7 @@ stepPacket prog pin = do
                  -- 'EvalContext'.
                , ecInputPort        = Just (piPort pin)
                , ecInputMeta        = piMetadata pin
+               , ecTime             = maybe (toSym (toInteger i)) id (piTime pin)
                })
       (drivePipeline prog)
 
@@ -371,6 +382,7 @@ data RunP4Error
   | TargetWithoutArchitecture P4.Target      -- ^ a @$target@ marker requires its architecture include
   | TargetArchMismatch P4.Architecture P4.Target  -- ^ @$target@ device does not belong to the @$arch@
   | UnsupportedTarget P4.Target              -- ^ the @$arch@ is modeled but this specific device is not yet supported
+  | RungBelowFloor Rung Rung                 -- ^ the caller picked a rung below the consumer's floor (picked, floor)
   | ElabError TypeError                      -- ^ elaboration failure
   | InstanceGraphError String                -- ^ §18.2 instance-graph evaluation failure (e.g. no 'main')
   deriving (Show)
@@ -417,12 +429,20 @@ elaborateP4 = elaborateP4With []
 -- threaded into the elaborator so a binder 'Core.ESnap' type-checks
 -- (@geSnapSeeds@ -> @ctxSnap@). 'elaborateP4' is the empty-binder alias.
 elaborateP4With :: [(P4.Name, P4.TypeRef)] -> P4.Program -> Either RunP4Error Elaborated
-elaborateP4With binders prog0 =
-  let P4.Program arch tgt _ = prog0
+elaborateP4With = elaborateP4At AtArchitecture
+
+-- | 'elaborateP4With' at a caller-chosen realization rung. The program's parsed
+-- @$arch@ fixes the architecture (hence the extension @x@); the 'RungChoice'
+-- supplies the realization level, combined into a 'P4.TargetChoice' by
+-- 'resolveRung'. The @$target@ marker is no longer consulted for selection
+-- (parsed-but-unread; its removal is a follow-up slice).
+elaborateP4At :: RungChoice -> [(P4.Name, P4.TypeRef)] -> P4.Program -> Either RunP4Error Elaborated
+elaborateP4At rc binders prog0 =
+  let P4.Program arch _tgt _ = prog0
       wrap :: (ArchDriver x, ArchElab x, Data x) => TargetModel -> (Either TypeError (GlobalEnv, D.Program x), [ElabWarning]) -> Either RunP4Error Elaborated
       wrap _  (Left e, _)             = Left (ElabError e)
       wrap tm (Right (ge, cprog), ws) = Right (Elaborated ge cprog tm ws)
-  in case targetChoice arch tgt of
+  in case resolveRung rc arch of
        Left err     -> Left err
        Right choice ->
          let tm = targetFor choice
@@ -444,22 +464,30 @@ elaborateP4With binders prog0 =
               P4.TNA     -> wrap tm (runElabBase (elabProgram @TnaExt  tm binders prog0))
               P4.T2NA    -> wrap tm (runElabBase (elabProgram @TnaExt  tm binders prog0))
               other      -> Left (UnsupportedArch (Just other))
-  where
-    -- Build the target selection from the parsed markers. A @$target@ marker
-    -- pins the concrete device (validated against the @$arch@ marker); its
-    -- ABSENCE selects the architecture's abstract target ('P4.SpecOf') — the
-    -- explicit "any conforming target" over-approximation, the universal default
-    -- realization (decision 14). A @$target@ is thus an optional refinement, not a
-    -- requirement; choosing the abstract target is sound, not a guess.
-    targetChoice :: Maybe P4.Architecture -> Maybe P4.Target -> Either RunP4Error P4.TargetChoice
-    targetChoice march mtgt = case mtgt of
-      Just dev -> case march of
-        Just a | a /= archOfTarget dev -> Left (TargetArchMismatch a dev)
-        Nothing                        -> Left (TargetWithoutArchitecture dev)
-        Just _                         -> Right (P4.Concrete dev)
-      Nothing  -> case march of
-        Just a  -> Right (P4.SpecOf a)
-        Nothing -> Right (P4.SpecOf P4.Core)
+
+-- | Combine a caller's 'RungChoice' (execution intent) with the program's parsed
+-- architecture (a language fact) into a 'P4.TargetChoice'. This is the ONE place
+-- arch↔device compatibility is checked — necessarily at runtime, since the arch
+-- is parsed. 'AtLanguage' maps to @SpecOf Core@ (the lattice root); against an
+-- arch program that is the deferred "abstract the externs" mode and the
+-- dispatcher rejects it loud until that mode is realized.
+resolveRung :: RungChoice -> Maybe P4.Architecture -> Either RunP4Error P4.TargetChoice
+resolveRung AtLanguage     _        = Right (P4.SpecOf P4.Core)
+resolveRung AtArchitecture (Just a) = Right (P4.SpecOf a)
+resolveRung AtArchitecture Nothing  = Right (P4.SpecOf P4.Core)
+resolveRung (AtDevice dev) (Just a)
+  | a == archOfTarget dev           = Right (P4.Concrete dev)
+  | otherwise                       = Left (TargetArchMismatch a dev)
+resolveRung (AtDevice dev) Nothing  = Left (TargetWithoutArchitecture dev)
+
+-- | Enforce a consumer's rung floor: the caller may pick any rung at or above the
+-- floor (the lattice is totally ordered), else a loud 'RungBelowFloor'. STF replay
+-- floors at 'Device', concrete run\/debug at 'Architecture', verification at
+-- 'Language' (i.e. accepts anything).
+requireRung :: Rung -> RungChoice -> Either RunP4Error RungChoice
+requireRung minRung rc
+  | rungOf rc >= minRung = Right rc
+  | otherwise            = Left (RungBelowFloor (rungOf rc) minRung)
 
 -- | Dispatch + elaborate ('elaborateP4'), then build the 'EvalContext' (seeding
 -- the two symbol-namespace roots from 'RunConfig') and bundle the
@@ -469,7 +497,16 @@ prepareP4
   :: forall mode. EvalCStep mode
   => P4.Program -> RunInput mode
   -> Either RunP4Error (PreparedP4 mode)
-prepareP4 prog ri = case elaborateP4With (riBinders ri) prog of
+prepareP4 = prepareP4At AtArchitecture
+
+-- | 'prepareP4' at a caller-chosen realization rung (see 'elaborateP4At'). The
+-- consumer's floor is enforced by the consumer's own entry point (e.g. STF replay
+-- floors at 'Device' before calling this), not here — this is the shared builder.
+prepareP4At
+  :: forall mode. EvalCStep mode
+  => RungChoice -> P4.Program -> RunInput mode
+  -> Either RunP4Error (PreparedP4 mode)
+prepareP4At rc prog ri = case elaborateP4At rc (riBinders ri) prog of
   Left err -> Left err
   Right (Elaborated @x ge cprog tm _elabWarnings) ->
     case evalInstanceGraph cprog of
@@ -499,6 +536,7 @@ prepareP4 prog ri = case elaborateP4With (riBinders ri) prog of
                  , ecInputPort        = Nothing
                  , ecInputMeta        = []
                  , ecDirectCounterSlot = Nothing
+                 , ecTime             = toSym (0 :: Integer)
                  , ecSnapshotSeeds    = seeds
                  }
              , p4Instantiate = instantiate >> seedProgramEntries cprog

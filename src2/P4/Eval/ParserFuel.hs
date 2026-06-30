@@ -2,10 +2,9 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Static parser-bound analysis (driver P2; see @.plans/p4c/driver-plan.md@
--- §7.7). A pure abstract interpreter over a parser's control-flow graph that
--- over-approximates, for one parser, both the maximum parse depth (bits) and the
--- maximum state-visit fuel, and rejects parsers whose loops are not bounded by
--- finite header-stack capacity.
+-- §7.7). A pure abstract interpreter over a parser's control-flow graph that,
+-- for one parser, computes a state-visit fuel that bounds the symbolic state
+-- machine, and rejects parsers whose loops can run forever.
 --
 -- It is pure — no Grisette, no @EvalI@ — so it can run before (and to bound) the
 -- symbolic state machine. Control flow is taken nondeterministically: @select@
@@ -14,18 +13,26 @@
 --
 -- == Termination resource
 --
--- The only finite static resource that forces a parser loop to terminate is
--- header-stack capacity: @extract(stk.next)@ / @extract(stk[i])@ each consume one
--- slot of a fixed-size stack, and an out-of-bounds access rejects. So the fuel is
--- unbounded — invalid P4, surfaced as 'Left' (the caller raises @interpError@) —
--- exactly when some cycle makes no header-stack progress (the subgraph of
--- no-push states in a strongly-connected component is itself cyclic). A non-stack
--- @extract@ or an @advance@ inside an otherwise stack-bounded loop runs a bounded
--- number of times, so it affects parse /depth/, never fuel.
+-- Two finite resources force a parser loop to terminate, per the P4-16 spec
+-- (intro: /"provided some header is extracted on each cycle, the packet itself
+-- provides a bound on the total execution of the parser"/):
 --
--- A non-compile-time @advance@ (or a width that is not statically determinable)
--- makes the parse /depth/ unbounded ('pbDepthBits' = 'Nothing', the MTU-fallback
--- case) without making the /fuel/ unbounded — it adds no state visits.
+-- (1) Header-stack capacity: @extract(stk.next)@ / @extract(stk[i])@ each consume
+--     one slot of a fixed-size stack; overflow rejects.
+-- (2) Input length: every fixed-width @extract@ / compile-time-positive @advance@
+--     consumes packet bits; past the end is @PacketTooShort@ (the runtime
+--     @canRead@/@wireLen@ gate). The packet is bounded by @maxPacketBits@ (the MTU
+--     modelling parameter), so such a cycle runs at most
+--     @maxPacketBits / min-bits-per-iteration@ times.
+--
+-- A loop is therefore rejected — invalid P4, surfaced as 'Left' (the caller
+-- raises @interpError@) — only when a cycle can recur making NO progress of either
+-- kind: it neither pushes a header stack nor is guaranteed to consume input (the
+-- subgraph of such no-progress states in a strongly-connected component is itself
+-- cyclic). This is exactly the spec's /"a compiler may reject a cycle that does
+-- not advance the cursor"/ (P4 parsers are Turing-complete, so general
+-- termination is undecidable; #46). A runtime-amount @advance@ may be zero, so it
+-- is not guaranteed progress.
 module Eval.ParserFuel
   ( ParserBound(..)
   , parserBound
@@ -37,30 +44,33 @@ import Control.Monad (foldM)
 import Data.Graph (SCC(..), stronglyConnComp)
 
 import Surface.Ast (Name)
-import Runtime.Type (VType(..), ValType)
+import Foundation.Type (VType(..), ValType)
 import qualified Core as C
 import qualified Core as S
 import qualified Core as D
 
--- | The static bound for one parser.
-data ParserBound = ParserBound
-  { pbFuel      :: !Int          -- ^ state-visit budget for @runParserStateMachine@
-  , pbDepthBits :: !(Maybe Int)  -- ^ max parse depth in bits; 'Nothing' if not statically bounded
+-- | The static bound for one parser: the symbolic-unroll fuel.
+newtype ParserBound = ParserBound
+  { pbFuel :: Int          -- ^ state-visit budget for @runParserStateMachine@
   } deriving (Eq, Show)
 
 -- | A statically-derived upper bound that may be unbounded.
 data Bound = Fin !Int | Unbounded
   deriving (Eq, Show)
 
--- | Compute one parser's bound. @resolveSub@ maps a parser-instance name (as it
--- appears in a sub-parser @apply@, i.e. 'S.SControlApply') to its definition, so
--- inter-procedural sub-parser depth can be inlined; P4 parsers are non-recursive,
--- so a back-reference is reported as 'Left'.
+-- | Compute one parser's fuel bound. @maxPacketBits@ is the packet-size
+-- modelling parameter (MTU, in bits): the spec's /"the packet itself provides a
+-- bound"/ instantiated at its maximum, so a cursor-advancing loop unrolls at most
+-- @maxPacketBits / min-bits-per-iteration@ times. @resolveSub@ maps a
+-- parser-instance name (as it appears in a sub-parser @apply@, i.e.
+-- 'S.SControlApply') to its definition; P4 parsers are non-recursive, so a
+-- back-reference is reported as 'Left'.
 parserBound
-  :: forall x. (Name -> Maybe (D.ParserDef x))
+  :: forall x. Int
+  -> (Name -> Maybe (D.ParserDef x))
   -> D.ParserDef x
   -> Either String ParserBound
-parserBound resolveSub = go []
+parserBound maxPacketBits _resolveSub = go []
   where
     -- One parser, with the in-progress instantiation stack for recursion detection.
     go :: [Name] -> D.ParserDef x -> Either String ParserBound
@@ -71,11 +81,11 @@ parserBound resolveSub = go []
           Left ("parser " ++ D.prsName p ++ " has no 'start' state")
       | otherwise = do
           infos <- traverse summarise reachStates
-          let cursorOf n = maybe (Fin 0) (\(_,c,_) -> c) (find1 n infos)
-              pushesOf n  = maybe []      (\(_,_,ps) -> ps) (find1 n infos)
-              nodes       = [ (n, n, filter (`elem` reach) (succsAt n)) | (n,_,_) <- infos ]
-          (fuel, depth) <- foldM (accSCC cursorOf pushesOf) (0, Fin 0) (stronglyConnComp nodes)
-          pure (ParserBound fuel (toMaybe depth))
+          let guaranteedOf n = maybe 0  (\(_,g,_) -> g)  (find1 n infos)
+              pushesOf n     = maybe [] (\(_,_,ps) -> ps) (find1 n infos)
+              nodes          = [ (n, n, filter (`elem` reach) (succsAt n)) | (n,_,_) <- infos ]
+          fuel <- foldM (accSCC guaranteedOf pushesOf) 0 (stronglyConnComp nodes)
+          pure (ParserBound fuel)
       where
         visited'   = D.prsName p : visited
         states     = D.prsStates p
@@ -84,86 +94,81 @@ parserBound resolveSub = go []
         reach      = reachable "start" succsAt
         reachStates = [ s | s <- states, D.psName s `elem` reach ]
 
-        -- Per-state cursor advance + header-stack pushes (recurses into
-        -- sub-parser applies for their depth).
-        summarise :: D.PState x -> Either String (Name, Bound, [(String, Int)])
+        -- Per-state guaranteed bit consumption (bits the state eats on every
+        -- execution) + header-stack pushes.
+        summarise :: D.PState x -> Either String (Name, Int, [(String, Int)])
         summarise s = do
-          (c, ps) <- blockDelta visited' (D.psStmts s)
-          pure (D.psName s, c, ps)
+          (g, ps) <- blockDelta visited' (D.psStmts s)
+          pure (D.psName s, g, ps)
 
-        -- Fold one SCC into the running (fuel, depth). An acyclic state runs once;
-        -- a cyclic SCC must make header-stack progress on every cycle, and then
-        -- iterates at most the total slots available to it.
-        accSCC cursorOf pushesOf (fuel, depth) = \case
-          AcyclicSCC n -> Right (fuel + 1, depth `addB` cursorOf n)
+        -- Fold one SCC into the running fuel. An acyclic state runs once; a cyclic
+        -- SCC must first pass 'checkProgress', then iterates at most the sum of the
+        -- two sound resource bounds (a resource that does not apply contributes 0,
+        -- and 'checkProgress' guarantees at least one applies on every cycle).
+        accSCC guaranteedOf pushesOf fuel = \case
+          AcyclicSCC _ -> Right (fuel + 1)
           CyclicSCC ns -> do
-            checkProgress ns pushesOf
-            let iters      = sum (map snd (nubFst (concatMap pushesOf ns)))
-                loopCursor = foldr (addB . cursorOf) (Fin 0) ns
-            Right ( fuel + iters * length ns
-                  , depth `addB` mulI iters loopCursor )
+            checkProgress ns guaranteedOf pushesOf
+            let stackIters  = sum (map snd (nubFst (concatMap pushesOf ns)))
+                bitsPerIter = [ g | n <- ns, let g = guaranteedOf n, g > 0 ]
+                packetIters = case bitsPerIter of
+                                [] -> 0
+                                _  -> ceilDiv maxPacketBits (minimum bitsPerIter)
+                iters = stackIters + packetIters
+            Right (fuel + iters * length ns)
+          where ceilDiv a b = (a + b - 1) `div` b
 
-        -- Reject a cycle that makes no header-stack progress: the subgraph
-        -- induced by the SCC's no-push states must be acyclic.
-        checkProgress ns pushesOf =
-          let zeroPush = [ n | n <- ns, null (pushesOf n) ]
-              sub      = [ (n, n, [ m | m <- succsAt n, m `elem` zeroPush ]) | n <- zeroPush ]
+        -- Reject a cycle that can recur making no progress: the subgraph induced
+        -- by the SCC's no-progress states (consume no guaranteed bits AND push no
+        -- stack) must be acyclic.
+        checkProgress ns guaranteedOf pushesOf =
+          let noProgress = [ n | n <- ns, guaranteedOf n == 0, null (pushesOf n) ]
+              sub = [ (n, n, [ m | m <- succsAt n, m `elem` noProgress ]) | n <- noProgress ]
           in if any isCyclic (stronglyConnComp sub)
                then Left ("unbounded parser loop in " ++ D.prsName p
-                          ++ ": a cycle through " ++ show zeroPush
-                          ++ " makes no header-stack progress")
+                          ++ ": a cycle through " ++ show noProgress
+                          ++ " neither extracts/advances nor pushes a header stack")
                else Right ()
 
         isCyclic = \case CyclicSCC _ -> True; _ -> False
 
-    -- A straight-line (or, defensively, nested) block's cursor advance + pushes.
-    blockDelta :: [Name] -> S.Block x -> Either String (Bound, [(String, Int)])
-    blockDelta visited = foldM step (Fin 0, [])
+    -- A straight-line (or, defensively, nested) block's guaranteed bit
+    -- consumption + header-stack pushes.
+    blockDelta :: [Name] -> S.Block x -> Either String (Int, [(String, Int)])
+    blockDelta visited = foldM step (0, [])
       where
-        step (c, ps) s = do (c', ps') <- stmtDelta visited s
-                            pure (addB c c', ps ++ ps')
+        step (g, ps) s = do (g', ps') <- stmtDelta visited s
+                            pure (g + g', ps ++ ps')
 
-    stmtDelta :: [Name] -> S.Stmt x -> Either String (Bound, [(String, Int)])
+    stmtDelta :: [Name] -> S.Stmt x -> Either String (Int, [(String, Int)])
     stmtDelta visited (S.Stmt _ node) = case node of
       S.SExpr e            -> pure (exprDelta e)
-      S.SAssign _ rhs      -> pure (exprDelta rhs)
-      S.SAssignOp _ lhs rhs -> do
-        let (cl, pl) = exprDelta lhs
-            (cr, pr) = exprDelta rhs
-        pure (addB cl cr, pl ++ pr)
-      S.SVarDecl _ _ me    -> pure (maybe (Fin 0, []) exprDelta me)
-      S.SStore _ e         -> pure (exprDelta e)
-      S.SLog _ me          -> pure (maybe (Fin 0, []) exprDelta me)
       S.SBlock blk         -> blockDelta visited blk
-      S.SIf _ t me         -> do (ct, pt) <- stmtDelta visited t
-                                 (ce, pe) <- maybe (pure (Fin 0, [])) (stmtDelta visited) me
-                                 pure (maxB ct ce, pt ++ pe)
-      -- A sub-parser apply advances the shared cursor by the callee's parse depth
-      -- and consumes none of *this* parser's stacks (so a caller loop whose only
-      -- progress is a sub-apply is correctly unbounded).
-      S.SControlApply nm _ -> case resolveSub (S.refName nm) of
-        Just sub -> do r <- go visited sub
-                       pure (maybe Unbounded Fin (pbDepthBits r), [])
-        Nothing  -> pure (Fin 0, [])
-      _                    -> pure (Fin 0, [])
+      S.SIf _ t me         -> do (gt, pt) <- stmtDelta visited t
+                                 (ge, pe) <- maybe (pure (0, [])) (stmtDelta visited) me
+                                 pure (min gt ge, pt ++ pe)   -- only one arm runs ⇒ guaranteed = min
+      -- A sub-parser apply conservatively contributes NO guaranteed progress to
+      -- THIS parser's cycles (== prior behaviour: it pushes none of this parser's
+      -- stacks, so a sub-apply-only cycle was, and stays, rejected). Proving a
+      -- sub-parser always consumes >=1 bit is a future tightening.
+      _                    -> pure (0, [])
 
-    -- Cursor effect of a statement-level expression. Packet methods that advance
-    -- the cursor (extract/advance) are the only contributors; extract/advance
-    -- return void, so they never nest inside other expressions.
-    exprDelta :: C.Expr x -> (Bound, [(String, Int)])
+    -- Guaranteed bit consumption of a statement-level expression. Only
+    -- extract/advance consume the cursor; they return void, so they never nest.
+    exprDelta :: C.Expr x -> (Int, [(String, Int)])
     exprDelta (C.Expr _ node) = case node of
       C.EExtract dst _      -> extractDelta dst
-      C.EExtractDiscard t _ -> (widthB t, [])
-      C.EAdvance amt        -> (advanceB amt, [])
-      _                     -> (Fin 0, [])
+      C.EExtractDiscard t _ -> (maybe 0 id (typeWidthBits t), [])
+      C.EAdvance amt        -> (advanceGuaranteed amt, [])
+      _                     -> (0, [])
 
-    -- An extract into a header-stack slot is a bounded push; an extract into a
-    -- plain header advances the cursor by the header width (and, being non-stack,
-    -- cannot bound a loop — but is fine off any cycle).
-    extractDelta :: C.Expr x -> (Bound, [(String, Int)])
+    -- A header-stack push is progress-by-push (counted in @stackIters@), so it
+    -- contributes 0 guaranteed bits here to avoid double-counting; a plain-header
+    -- extract guarantees the header's (statically positive) width.
+    extractDelta :: C.Expr x -> (Int, [(String, Int)])
     extractDelta dst = case stackOf dst of
-      Just (path, size, elemT) -> (widthB elemT, [(path, size)])
-      Nothing                  -> (maybe Unbounded widthB (C.exprValType dst), [])
+      Just (path, size, _) -> (0, [(path, size)])
+      Nothing              -> (maybe 0 id (typeWidthBits =<< C.exprValType dst), [])
 
     -- If @dst@ is a header-stack push, its (path, declared size, element type).
     stackOf :: C.Expr x -> Maybe (String, Int, ValType)
@@ -188,10 +193,10 @@ parserBound resolveSub = go []
       C.ECast e             -> pathOf e
       _                     -> "?"
 
-    -- advance(n): a compile-time constant amount is bounded; a runtime amount
-    -- makes the depth unbounded (not the fuel — advance pushes no stack).
-    advanceB :: C.Expr x -> Bound
-    advanceB e = case constInt e of Just v -> Fin (fromInteger v); Nothing -> Unbounded
+    -- advance(n): a compile-time positive amount is guaranteed progress; a runtime
+    -- amount may be 0 ⇒ no guarantee (a cycle bounded only by it is rejected).
+    advanceGuaranteed :: C.Expr x -> Int
+    advanceGuaranteed e = case constInt e of Just v | v > 0 -> fromInteger v; _ -> 0
 
     constInt :: C.Expr x -> Maybe Integer
     constInt = \case
@@ -315,13 +320,6 @@ addB _ _             = Unbounded
 maxB :: Bound -> Bound -> Bound
 maxB (Fin a) (Fin b) = Fin (max a b)
 maxB _ _             = Unbounded
-
-mulI :: Int -> Bound -> Bound
-mulI k (Fin a) = Fin (k * a)
-mulI _ Unbounded = Unbounded
-
-toMaybe :: Bound -> Maybe Int
-toMaybe = \case Fin n -> Just n; Unbounded -> Nothing
 
 -- | Successor states of a transition (accept/reject are sinks).
 transSuccs :: D.Transition x -> [Name]

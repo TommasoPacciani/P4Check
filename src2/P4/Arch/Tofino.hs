@@ -16,13 +16,14 @@
 -- call/method nodes; stateful externs (@Register@/@Counter@/@Meter@/…) route
 -- through the shared Core stateful path ('elabStatefulExtern'). The
 -- abstract-method invokers (@RegisterAction.execute@, …) carry the receiver
--- 'ObjectId' and are run via 'Eval.invokeAbstract' (slice B4b).
+-- 'ObjectId' and are run via 'Eval.invokeAbstract' (slice T3).
 --
--- Eval scope (slice B4a): @Hash@/@Random@, @Mirror@/@Resubmit@/@Digest@ (write
--- 'Arch.ArchState'), and the pure free functions are evaluated faithfully; the
--- per-object state/compute externs (incremental @Checksum@, @ParserCounter@,
--- @MathUnit@, @RegisterParam@) are TYPED here but DEFERRED at eval to slice B4d
--- with a loud 'NotYetImplemented' — never a silent no-op.
+-- Eval scope: @Hash@/@Random@, @Mirror@/@Resubmit@/@Digest@ (write
+-- 'Runtime.ArchState'), the pure free functions, the @RegisterAction@ RMW +
+-- @predicate@ (T3-B/C) and @MathUnit@/@RegisterParam@ (T3-D/E) are evaluated;
+-- the remaining per-object externs (incremental @Checksum@ → T4, @ParserCounter@
+-- \/ @ParserPriority@ → T6) are TYPED here but DEFERRED at eval with a loud
+-- 'NotYetImplemented' — never a silent no-op.
 module Arch.Tofino
   ( TnaExt(..)
   , TnaExpr
@@ -31,34 +32,45 @@ module Arch.Tofino
 import qualified Surface.Ast as P4
 import qualified Core as C
 import Core (Expr, exprType, renderFQN, Ref)
-import Runtime.Type (VType(..), ExprTy(..), OpenVType, TArg)
+import Foundation.Type (VType(..), ExprTy(..), ValType, OpenVType, TArg)
 import Runtime.Object (ObjectId)
-import Runtime.Stateful.Types (CounterRepr(..), MeterMode(..))
-import Elaborate (ArchElab(..), ResolvedExtern(..), TypeError(..), Elab)
+import Foundation.Stateful (CounterRepr(..), MeterMode(..), StatefulSchemaId)
+import Elaborate (ArchElab(..), ResolvedExtern(..), TypeError(..), Elab, ObjectDescriptor(..), resolveObject)
 import qualified Data.Map.Strict as Map
 import Elaborate.Stateful
   ( elabRegisterFromArgs, elabCounterEnumStyle, elabMeterEnumStyle
   , elabDirectCounterEnumStyle, elabDirectMeterEnumStyle )
 import Control.Monad.Except (throwError)
+import Control.Monad.Reader (ask)
 import Data.Data (Data)
 import Data.Bits ((.&.))
 
-import Eval (EvalArchExt(..), evalExpr)
-import Runtime.Env (EvalCStep, EvalI, interpError, rtArchState, rtPacket, scTarget)
+import Eval (EvalArchExt(..), evalExpr, assignLValue, readVarCell, invokeAbstract, allocScratchCell, readLRef)
+import Eval.Expr (demand)
+import Eval.Types (LRef(..))
+import Runtime.Extern (registerReadById, registerWriteById)
+import Runtime.Stateful (lookupStatefulSchema)
+import Runtime.Stateful.Instance (eiName)
+import Runtime.Env
+  ( EvalCStep, EvalI, interpError, rtArchState, rtPacket, scTarget
+  , objectIdOf, scObjectGraph, scObjectInits, odBoundRegister )
 import Runtime.Context (currentStaticEnv)
 import Runtime.Value
   ( Value(..), OutCopy(..), PacketPath(..), Packet(..), EmittedPacket(..) )
-import Runtime.Value.Conversion (someBVEqInt)
-import Runtime.Ops (someBVWidth)
-import Runtime.Packet (emittedPacketCursor)
+import Runtime.Value.Conversion (someBVEqInt, serializeValueBV, intToSomeBV, someBVToInteger)
+import Runtime.Ops (someBVWidth, toIdent)
+import Runtime.Checksum (hashBitsByAlgo)
+import Runtime.Fresh (freshDefinedValueFromType, defaultValueFromType)
+import Runtime.BinOp (evalBinOp)
+import Runtime.Packet (emittedPacketCursor, canRead, readPacketValueWithVarbit_, cursorAdd)
 import Runtime.Monad (mrgModify')
-import Runtime.Target (asMetaSchema, tmArch, MetaBus(..))
+import Runtime.Target (asMetaSchema, asPortMetadataSize, tmArch, MetaBus(..))
 import Arch.Model
   ( ArchDriver(..), StageNode(..), runStage, seedDeparseBuffer, getEmitted
   , seedMetaFields, setBusField, busFieldBV, bvOfWidth, setBusValid )
-import Grisette (mrgReturn, toSym, symNot, (.&&))
+import Grisette (mrgReturn, toSym, symNot, (.&&), bvSelect, bvConcat, bvZext, freshString, SymInteger, ssym, (#), type (-~>))
 import qualified Grisette.Unified as U
-import qualified Arch.ArchState as AS
+import qualified Runtime.ArchState as AS
 
 type TnaExpr = Expr TnaExt
 
@@ -72,17 +84,17 @@ type TnaExpr = Expr TnaExt
 -- result width off the instance's type arguments). Stateful Register/Counter/
 -- Meter/etc. are NOT here (shared Core stateful path).
 data TnaExt
-  -- Checksum (incremental csum16 object) — eval deferred to B4d ----------------
+  -- Checksum (incremental csum16 object) — eval deferred to T4 -----------------
   = TnaChecksumAdd                   !Ref !(Expr TnaExt)   -- ^ @csum.add(data)@
   | TnaChecksumSubtract              !Ref !(Expr TnaExt)   -- ^ @csum.subtract(data)@
   | TnaChecksumSubtractAllAndDeposit !Ref !(Expr TnaExt)   -- ^ @csum.subtract_all_and_deposit(out)@
   | TnaChecksumGet                   !Ref                  -- ^ @csum.get()@ → bit<16>
   | TnaChecksumVerify                !Ref                  -- ^ @csum.verify()@ → bool
   | TnaChecksumUpdate                !Ref !(Expr TnaExt) !Bool -- ^ @csum.update(data[, zeros_as_ones])@
-  -- Hash / Random -------------------------------------------------------------
-  | TnaHashGet   !Ref ![Expr TnaExt]                       -- ^ @Hash<W>.get(data)@ → W
-  | TnaRandomGet !Ref                                      -- ^ @Random<W>.get()@ → W
-  -- ParserCounter / ParserPriority — eval deferred to B4d ---------------------
+  -- Hash / Random (stateless; algo + out width W pinned at elaboration) --------
+  | TnaHashGet   !String !Integer !(Expr TnaExt) -- ^ @Hash<W>(algo).get(data)@: algo, out width W, data
+  | TnaRandomGet !Integer                        -- ^ @Random<W>.get()@ → W (out width W)
+  -- ParserCounter / ParserPriority — eval deferred to T6 ----------------------
   | TnaParserCounterSet  !Ref !(Expr TnaExt)               -- ^ @set(value)@
   | TnaParserCounterSet8 !Ref ![Expr TnaExt]              -- ^ @set(field, max, rotate, mask, add)@
   | TnaParserCounterIsZero !Ref                           -- ^ @is_zero()@ → bool
@@ -90,14 +102,14 @@ data TnaExt
   | TnaParserCounterIncr !Ref !(Expr TnaExt)              -- ^ @increment(value)@
   | TnaParserCounterDecr !Ref !(Expr TnaExt)              -- ^ @decrement(value)@
   | TnaParserPrioritySet !Ref !(Expr TnaExt)              -- ^ @set(prio)@
-  -- MathUnit / RegisterParam — eval deferred to B4d ---------------------------
-  | TnaMathExecute       !Ref !(Expr TnaExt)              -- ^ @MathUnit<T>.execute(x)@ → T
-  | TnaRegisterParamRead !Ref                            -- ^ @RegisterParam<T>.read()@ → T
+  -- MathUnit / RegisterParam (T3-D / T3-E) ------------------------------------
+  | TnaMathExecute       !Ref !(Expr TnaExt) !Integer    -- ^ @MathUnit<T>.execute(x)@ → T (T = bit<W>)
+  | TnaRegisterParamRead !Ref !ValType                   -- ^ @RegisterParam<T>.read()@ → T
   -- forwarding-adjacent: Mirror / Resubmit / Digest (write ArchState) ---------
   | TnaMirrorEmit   !Ref !(Expr TnaExt) !(Maybe (Expr TnaExt)) -- ^ @Mirror.emit(session[, hdr])@
   | TnaResubmitEmit !Ref !(Maybe (Expr TnaExt))           -- ^ @Resubmit.emit([hdr])@
   | TnaDigestPack   !Ref !(Expr TnaExt)                   -- ^ @Digest.pack(data)@
-  -- abstract-apply invokers (A4) — eval in B4b --------------------------------
+  -- abstract-apply invokers (A4) — eval in T3-B ------------------------------
   | TnaRegActionExecute       !Ref !(Maybe (Expr TnaExt)) -- ^ @RegisterAction.execute[(index)]@
   | TnaRegActionExecuteLog    !Ref                        -- ^ @RegisterAction.execute_log()@
   | TnaRegActionPredicate     !Ref ![Expr TnaExt]        -- ^ @RegisterAction.predicate(...)@ → bit<4>
@@ -112,6 +124,7 @@ data TnaExt
   | TnaIsValidated !(Expr TnaExt)                             -- ^ @is_validated(field)@ → bool
   | TnaSizeInBits  !(Expr TnaExt)                             -- ^ @sizeInBits(h)@ → bit<32>
   | TnaSizeInBytes !(Expr TnaExt)                            -- ^ @sizeInBytes(h)@ → bit<32>
+  | TnaPortMetadataUnpack !ValType                          -- ^ @port_metadata_unpack<T>(pkt)@ → T (result type T)
   deriving (Eq, Show, Data)
 
 --------------------------------------------------------------------------------
@@ -132,6 +145,10 @@ instance ArchElab TnaExt where
     ("", "is_validated", _, [x]) -> Just (pure (TnaIsValidated x))
     ("", "sizeInBits",   _, [h]) -> Just (pure (TnaSizeInBits h))
     ("", "sizeInBytes",  _, [h]) -> Just (pure (TnaSizeInBytes h))
+    ("", "port_metadata_unpack", _, [_pktE]) -> Just $ case reReturn re of
+      TVal vt -> pure (TnaPortMetadataUnpack vt)
+      _ -> throwError (NotYetImplemented
+             "TNA port_metadata_unpack: result type is not a value type" (reLoc re))
     -- Checksum (incremental csum16) -------------------------------------------
     ("Checksum", "add",      Just o, [d]) -> Just (pure (TnaChecksumAdd o d))
     ("Checksum", "subtract", Just o, [d]) -> Just (pure (TnaChecksumSubtract o d))
@@ -140,9 +157,13 @@ instance ArchElab TnaExt where
     ("Checksum", "verify", Just o, []) -> Just (pure (TnaChecksumVerify o))
     ("Checksum", "update", Just o, [d])    -> Just (pure (TnaChecksumUpdate o d False))
     ("Checksum", "update", Just o, [d, z]) -> Just (TnaChecksumUpdate o d <$> boolLit (reLoc re) z)
-    -- Hash / Random -----------------------------------------------------------
-    ("Hash",   "get", Just o, ds) -> Just (pure (TnaHashGet o ds))
-    ("Random", "get", Just o, []) -> Just (pure (TnaRandomGet o))
+    -- Hash / Random (algo + out width W pinned here) --------------------------
+    ("Hash",   "get", _, [d]) -> Just $ do
+      ctx  <- ask
+      algo <- resolveTnaHashAlgo ctx re
+      w    <- widthOfReturn re
+      pure (TnaHashGet algo w d)
+    ("Random", "get", _, []) -> Just (TnaRandomGet <$> widthOfReturn re)
     -- ParserCounter / ParserPriority ------------------------------------------
     ("ParserCounter", "set", Just o, [v])            -> Just (pure (TnaParserCounterSet o v))
     ("ParserCounter", "set", Just o, vs@[_,_,_,_,_]) -> Just (pure (TnaParserCounterSet8 o vs))
@@ -152,8 +173,8 @@ instance ArchElab TnaExt where
     ("ParserCounter", "decrement", Just o, [v]) -> Just (pure (TnaParserCounterDecr o v))
     ("ParserPriority", "set", Just o, [p]) -> Just (pure (TnaParserPrioritySet o p))
     -- MathUnit / RegisterParam ------------------------------------------------
-    ("MathUnit",      "execute", Just o, [x]) -> Just (pure (TnaMathExecute o x))
-    ("RegisterParam", "read",    Just o, []) -> Just (pure (TnaRegisterParamRead o))
+    ("MathUnit",      "execute", Just o, [x]) -> Just (TnaMathExecute o x <$> widthOfReturn re)
+    ("RegisterParam", "read",    Just o, []) -> Just (TnaRegisterParamRead o <$> valTypeOfReturn re)
     -- Mirror / Resubmit / Digest ----------------------------------------------
     ("Mirror",   "emit", Just o, [s])    -> Just (pure (TnaMirrorEmit o s Nothing))
     ("Mirror",   "emit", Just o, [s, h]) -> Just (pure (TnaMirrorEmit o s (Just h)))
@@ -168,6 +189,37 @@ instance ArchElab TnaExt where
     ("SelectorAction", "execute", Just o, [])  -> Just (pure (TnaSelectorActionExecute o Nothing))
     ("SelectorAction", "execute", Just o, [i]) -> Just (pure (TnaSelectorActionExecute o (Just i)))
     _ -> Nothing
+    where
+      -- The out width W of @Hash<W>@ / @Random<W>@ from the (grounded) return type.
+      widthOfReturn r = case reReturn r of
+        TVal (TBits bw) -> pure bw
+        _ -> throwError (NotYetImplemented "TNA Hash/Random: result type is not bit<W>" (reLoc r))
+      -- @MathUnit<T>@ result width (T = bit<W>); MathUnit's UF is a bit-vector codomain.
+      -- @RegisterParam<T>@ result type T (any value type the CP config carries).
+      valTypeOfReturn r = case reReturn r of
+        TVal vt -> pure vt
+        _ -> throwError (NotYetImplemented "TNA RegisterParam: result is not a value type" (reLoc r))
+      -- @Hash<W>(algo)@: the algorithm is a ctor arg on the instance, read off the
+      -- retained ctor args and pinned onto the node (eval is a stateless dispatch).
+      resolveTnaHashAlgo ctx r = case reObjName r >>= resolveObject ctx of
+        Just (_, desc) | Just a <- ctorAlgo (odCtorArgs desc) -> pure a
+        _ -> throwError (NotYetImplemented
+               ("TNA Hash: unsupported or missing algorithm for instance "
+                ++ maybe "<?>" id (reObjName r)) (reLoc r))
+      ctorAlgo args = case args of
+        (a : _) | P4.BinaryOperation P4.Member _ rr <- argExpr a
+                , P4.NameUsage (P4.NameRef _ mem)    <- P4.locVal rr -> canonAlgo mem
+        _ -> Nothing
+      argExpr (P4.Argument _ e)        = P4.locVal e
+      argExpr (P4.NamedArgument _ _ e) = P4.locVal e
+      -- HashAlgorithm_t → kernel-canonical name; unmodeled members (RANDOM, XOR8/32,
+      -- CRC8/64, CUSTOM-via-CRCPolynomial) fail loud at elab (sound, never silent).
+      canonAlgo = \case
+        "IDENTITY" -> Just "identity"
+        "XOR16"    -> Just "xor16"
+        "CRC16"    -> Just "crc16"
+        "CRC32"    -> Just "crc32"
+        _          -> Nothing
 
   archNativeSelectRange _ = False
 
@@ -204,59 +256,195 @@ intLit _   (C.Expr _ (C.ELit (C.LInt n))) = pure n
 intLit loc _ = throwError (NotYetImplemented "Tofino funnel_shift_right shift amount must be an int literal" loc)
 
 --------------------------------------------------------------------------------
--- Evaluation (slice B4a: Digest faithful; A4 invokers → B4b; per-object
--- state/compute externs → B4d, all loud — never a silent no-op)
+-- Evaluation (Digest/Hash/Random/free-fns + RegisterAction RMW (T3-B/C) +
+-- MathUnit/RegisterParam (T3-D/E) faithful; Checksum→T4, ParserCounter→T6,
+-- Mirror/Resubmit→T2 deferred, all loud — never a silent no-op)
 --------------------------------------------------------------------------------
 
 instance EvalArchExt TnaExt where
   evalArchExt :: forall mode. EvalCStep mode => P4.Location -> TnaExt -> EvalI mode (Value mode)
-  evalArchExt _loc = \case
+  evalArchExt loc = \case
     -- Digest.pack(data): record the digest stream data for the control plane.
     TnaDigestPack _oid d -> do
       dataVal <- evalExpr d
       mrgModify' @mode (\c -> c { rtArchState = (rtArchState c) { AS.asDigest = Just dataVal } })
       mrgReturn VVoid
 
-    -- Abstract-method invokers — wired to 'Eval.invokeAbstract' in slice B4b.
-    TnaRegActionExecute{}       -> b4b "RegisterAction.execute"
-    TnaRegActionExecuteLog{}    -> b4b "RegisterAction.execute_log"
-    TnaRegActionPredicate{}     -> b4b "RegisterAction.predicate"
-    TnaDirectRegActionExecute{} -> b4b "DirectRegisterAction.execute"
-    TnaSelectorActionExecute{}  -> b4b "SelectorAction.execute"
+    -- T3-B RegisterAction.execute[(index)] — the read-modify-write the abstract
+    -- @apply(inout T value, out U rv)@ defines: read the bound register lane into
+    -- a scratch cell, invoke @apply@ over it (§6.8 copy-in/out mutates the cell),
+    -- write the mutated value back, return @rv@. The bound register's schema id
+    -- comes from the T3-A 'scObjectInits' binding.
+    TnaRegActionExecute ref mIdxE -> do
+      oid <- oidOf ref
+      sid <- boundRegisterOf oid "RegisterAction.execute"
+      idxVal <- maybe (interpError "Tofino RegisterAction.execute: indexed execute requires an index")
+                      (\idxE -> evalExpr idxE >>= demand) mIdxE
+      regActionRMW oid sid idxVal
 
-    -- Per-object state/compute externs — modeled in slice B4d. The result width
-    -- (@Hash\<W\>@/@Random\<W\>@) and per-object config (Checksum accumulator,
-    -- MathUnit, RegisterParam) are not yet threaded; failing loud is sound.
-    TnaChecksumAdd{}                   -> b4d "Checksum.add"
-    TnaChecksumSubtract{}              -> b4d "Checksum.subtract"
-    TnaChecksumSubtractAllAndDeposit{} -> b4d "Checksum.subtract_all_and_deposit"
-    TnaChecksumGet{}                   -> b4d "Checksum.get"
-    TnaChecksumVerify{}                -> b4d "Checksum.verify"
-    TnaChecksumUpdate{}                -> b4d "Checksum.update"
-    TnaHashGet{}             -> b4d "Hash.get"
-    TnaRandomGet{}           -> b4d "Random.get"
-    TnaParserCounterSet{}    -> b4d "ParserCounter.set"
-    TnaParserCounterSet8{}   -> b4d "ParserCounter.set/5"
-    TnaParserCounterIsZero{} -> b4d "ParserCounter.is_zero"
-    TnaParserCounterIsNeg{}  -> b4d "ParserCounter.is_negative"
-    TnaParserCounterIncr{}   -> b4d "ParserCounter.increment"
-    TnaParserCounterDecr{}   -> b4d "ParserCounter.decrement"
-    TnaParserPrioritySet{}   -> b4d "ParserPriority.set"
-    TnaMathExecute{}         -> b4d "MathUnit.execute"
-    TnaRegisterParamRead{}   -> b4d "RegisterParam.read"
-    TnaMirrorEmit{}          -> b4d "Mirror.emit"
-    TnaResubmitEmit{}        -> b4d "Resubmit.emit"
-    TnaMax{}                 -> b4d "max"
-    TnaMin{}                 -> b4d "min"
-    TnaFunnelShiftRight{}    -> b4d "funnel_shift_right"
-    TnaInvalidate{}          -> b4d "invalidate"
-    TnaIsValidated{}         -> b4d "is_validated"
-    TnaSizeInBits{}          -> b4d "sizeInBits"
-    TnaSizeInBytes{}         -> b4d "sizeInBytes"
+    -- T3-C predicate(cmplo, cmphi) = (bit<4>)(1 << (2*hi + lo)); both args are
+    -- @optional default-false bools. A pure one-hot nibble, no fork on the lane.
+    TnaRegActionPredicate _ref args -> do
+      let argAt i = case drop i args of (e : _) -> Just e; _ -> Nothing
+      loB <- maybe (mrgReturn (toSym False)) evalBoolArg (argAt 0)
+      hiB <- maybe (mrgReturn (toSym False)) evalBoolArg (argAt 1)
+      let nib :: Integer -> Value mode
+          nib v = VBits (toSym True) (bvOfWidth 4 v)
+      U.mrgIf @mode hiB
+        (U.mrgIf @mode loB (mrgReturn (nib 8)) (mrgReturn (nib 4)))
+        (U.mrgIf @mode loB (mrgReturn (nib 2)) (mrgReturn (nib 1)))
+
+    -- Deferred register-action forms (loud, never silent):
+    TnaRegActionExecuteLog{}    -> defer "T3-F" "RegisterAction.execute_log"
+    TnaDirectRegActionExecute{} -> defer "T5"   "DirectRegisterAction.execute"  -- per-table-entry register lives in T5
+    TnaSelectorActionExecute{}  -> defer "T5"   "SelectorAction.execute"        -- ActionSelector + liveness register live in T5
+
+    -- Per-object state/compute externs — deferred to their owning slice (loud,
+    -- never a silent no-op). The result width and per-object config are not yet
+    -- threaded for these.
+    TnaChecksumAdd{}                   -> defer "T4" "Checksum.add"
+    TnaChecksumSubtract{}              -> defer "T4" "Checksum.subtract"
+    TnaChecksumSubtractAllAndDeposit{} -> defer "T4" "Checksum.subtract_all_and_deposit"
+    TnaChecksumGet{}                   -> defer "T4" "Checksum.get"
+    TnaChecksumVerify{}                -> defer "T4" "Checksum.verify"
+    TnaChecksumUpdate{}                -> defer "T4" "Checksum.update"
+    -- Hash<W>(algo).get(data): shared CRC/checksum kernel, fit to W (uninterpreted
+    -- in symbolic mode). The shared hash kernel T2-A/T5-C member-hashing consume.
+    TnaHashGet algo w dataE -> do
+      bits <- hashBitsByAlgo algo =<< evalExpr dataE
+      let w' = fromIntegral w
+          nw = someBVWidth bits
+          fit | nw == w'  = bits
+              | nw >  w'  = bvSelect 0 w' bits
+              | otherwise = bvZext w' bits
+      mrgReturn (VBits (toSym True) fit)
+
+    -- Random<W>.get(): uniform draw = fresh DEFINED symbolic W-bit value.
+    TnaRandomGet w ->
+      freshDefinedValueFromType @mode (\n -> toIdent <$> freshString n)
+                                "tna.random" (TBits w)
+    TnaParserCounterSet{}    -> defer "T6" "ParserCounter.set"
+    TnaParserCounterSet8{}   -> defer "T6" "ParserCounter.set/5"
+    TnaParserCounterIsZero{} -> defer "T6" "ParserCounter.is_zero"
+    TnaParserCounterIsNeg{}  -> defer "T6" "ParserCounter.is_negative"
+    TnaParserCounterIncr{}   -> defer "T6" "ParserCounter.increment"
+    TnaParserCounterDecr{}   -> defer "T6" "ParserCounter.decrement"
+    TnaParserPrioritySet{}   -> defer "T6" "ParserPriority.set"
+    -- T3-D MathUnit.execute(x): an uninterpreted function of the input, keyed by
+    -- the instance (its configured interpolation table) — the settled sound
+    -- over-approximation, NOT the faithful fixed-point interpolation. Symbolic: a
+    -- fixed UF symbol applied to x, fit to the result width. Concrete: the
+    -- interpolation is not modeled, so fail loud rather than fake a value.
+    TnaMathExecute ref xE w -> do
+      oid <- oidOf ref
+      xb  <- tnaBits =<< evalExpr xE
+      U.withMode @mode
+        (interpError "Tofino MathUnit.execute: fixed-point interpolation not modeled (symbolic-only over-approximation)")
+        (let f = ssym (toIdent ("tna.mathunit." ++ show oid)) :: SymInteger -~> SymInteger
+         in mrgReturn (VBits (toSym True) (intToSomeBV @mode (fromIntegral w) (f # someBVToInteger @mode xb))))
+
+    -- T3-E RegisterParam.read(): the control-plane-configured constant of type T,
+    -- one per instance. A defined value keyed deterministically by the object id,
+    -- so every read returns the same value (symbolic: one fixed per-instance
+    -- symbol; concrete: the defined default, no register-param config input wired).
+    TnaRegisterParamRead ref ty -> do
+      oid <- oidOf ref
+      freshDefinedValueFromType @mode
+        (\n -> mrgReturn (toIdent ("tna.regparam." ++ show oid ++ "." ++ n)))
+        "tna.regparam" ty
+    TnaMirrorEmit{}          -> defer "T2" "Mirror.emit"
+    TnaResubmitEmit{}        -> defer "T2" "Resubmit.emit"
+    -- max/min<T>(a,b): pick by the value's own P4 ordering.
+    TnaMax a b -> tnaPick P4.GEQ a b
+    TnaMin a b -> tnaPick P4.LEQ a b
+
+    -- funnel_shift_right(out dst, s1, s2, amt): dst = (s1 ++ s2) >> amt, low width(T).
+    TnaFunnelShiftRight dstE s1E s2E amt -> do
+      b1 <- tnaBits =<< evalExpr s1E
+      b2 <- tnaBits =<< evalExpr s2E
+      let w  = someBVWidth b1
+          lo = bvSelect (fromIntegral amt) w (bvConcat b1 b2)
+      assignLValue dstE (VBits (toSym True) lo)
+      mrgReturn VVoid
+
+    -- sizeInBits / sizeInBytes(x): serialized width of the value.
+    TnaSizeInBits  x -> tnaSize id          =<< evalExpr x
+    TnaSizeInBytes x -> tnaSize (`div` 8)   =<< evalExpr x
+
+    -- PHV field-level validity → folded into T8 (not header validity). Loud.
+    TnaInvalidate{}         -> defer "T8" "invalidate"
+    TnaIsValidated{}        -> defer "T8" "is_validated"
+
+    -- port_metadata_unpack<T>(pkt): read T from the front of the phase-0 region
+    -- (prepended ahead of the packet by the driver), then consume the FULL
+    -- PORT_METADATA_SIZE region so subsequent extracts stay aligned. bf-p4c lowers
+    -- this to @pkt.extract<T>@ against a separate phase-0 buffer; in our flat-wire
+    -- model the region is inline, so we advance the whole region width here.
+    TnaPortMetadataUnpack vt -> do
+      sc  <- currentStaticEnv @mode
+      pms <- maybe (interpError "Tofino port_metadata_unpack: the arch model carries no PORT_METADATA_SIZE")
+                   mrgReturn (asPortMetadataSize (tmArch (scTarget sc)))
+      shape <- defaultValueFromType @mode "port_metadata_unpack" vt
+      ok    <- canRead @mode (fromIntegral pms)
+      U.mrgIf @mode ok
+        (do v <- readPacketValueWithVarbit_ @mode Nothing shape
+            cursorAdd @mode (fromIntegral pms)
+            mrgReturn v)
+        (interpError "Tofino port_metadata_unpack: phase-0 region absent (driver prepend invariant violated)")
     where
-      b4b, b4d :: String -> EvalI mode (Value mode)
-      b4b n = interpError ("Tofino " ++ n ++ ": abstract-method invocation not yet wired (slice B4b)")
-      b4d n = interpError ("Tofino " ++ n ++ ": not yet implemented (slice B4d)")
+      defer :: String -> String -> EvalI mode (Value mode)
+      defer slice n = interpError ("Tofino " ++ n ++ ": not yet implemented (slice " ++ slice ++ ")")
+      -- Resolve a receiver reference to its per-instance 'ObjectId' (the eval
+      -- seam): a residual generative ref fails loud inside 'objectIdOf'.
+      oidOf :: Ref -> EvalI mode ObjectId
+      oidOf ref = do
+        sc <- currentStaticEnv @mode
+        mrgReturn (objectIdOf (scObjectGraph sc) ref)
+      -- The T3-A bound-register schema id for a RegisterAction object (loud if a
+      -- register-action node carries no binding — an invariant violation).
+      boundRegisterOf :: ObjectId -> String -> EvalI mode StatefulSchemaId
+      boundRegisterOf oid who = do
+        sc <- currentStaticEnv @mode
+        maybe (interpError ("Tofino " ++ who ++ ": no bound register for object " ++ show oid
+                            ++ " (T3-A binding missing)"))
+              mrgReturn
+              (odBoundRegister =<< lookup oid (scObjectInits sc))
+      -- The read-modify-write loop §execute defines: read lane -> stage value
+      -- (inout) + rv (out) in scratch cells -> invoke @apply@ (§6.8 mutates them)
+      -- -> write the mutated value back -> return rv.
+      regActionRMW :: ObjectId -> StatefulSchemaId -> Value mode -> EvalI mode (Value mode)
+      regActionRMW oid sid idxVal = do
+        seed     <- eiName <$> lookupStatefulSchema @mode sid
+        value    <- registerReadById @mode (Just loc) seed sid idxVal
+        valueLoc <- allocScratchCell value
+        rvLoc    <- allocScratchCell value     -- out param: bindParams defaults it, content overwritten on copy-out
+        _        <- invokeAbstract oid "apply" [Right (LRef valueLoc []), Right (LRef rvLoc [])]
+        value'   <- readLRef (LRef valueLoc [])
+        registerWriteById @mode (Just loc) seed sid idxVal value'
+        readLRef (LRef rvLoc [])
+      -- Evaluate a predicate operand to its symbolic boolean.
+      evalBoolArg :: Expr TnaExt -> EvalI mode (U.GetBool mode)
+      evalBoolArg e = do
+        v <- evalExpr e >>= demand
+        case v of
+          VBool _ b -> mrgReturn b
+          _         -> interpError "Tofino RegisterAction.predicate: argument is not a bool"
+      tnaBits :: Value mode -> EvalI mode (U.GetSomeWordN mode)
+      tnaBits (VBits _ b) = mrgReturn b
+      tnaBits _           = interpError "Tofino: expected a bit<W> value"
+      tnaPick :: P4.BinaryOperation -> Expr TnaExt -> Expr TnaExt -> EvalI mode (Value mode)
+      tnaPick op a b = do
+        va  <- evalExpr a
+        vb  <- evalExpr b
+        cmp <- evalBinOp op va vb
+        case cmp of
+          VBool _ gb -> U.mrgIf @mode gb (mrgReturn va) (mrgReturn vb)
+          _          -> interpError "Tofino max/min: comparison did not yield bool"
+      tnaSize :: (Int -> Int) -> Value mode -> EvalI mode (Value mode)
+      tnaSize f v = do
+        mb <- serializeValueBV v
+        let n = maybe 0 someBVWidth mb
+        mrgReturn (VBits (toSym True) (bvOfWidth 32 (fromIntegral (f n))))
 
 --------------------------------------------------------------------------------
 -- The TNA device-model driver (ArchDriver) — slice B4a: PSA-shaped two pass,
@@ -276,11 +464,19 @@ driveTna stages emitBounds = case leaves stages of
   [igPrsr, ig, igDprsr, egPrsr, eg, egDprsr] -> do
     wIngress <- emitBoundOf igDprsr
     wEgress  <- emitBoundOf egDprsr
-    -- Intrinsic-metadata headers are arch-provided ⇒ always valid.
+    -- Ingress provisioning. ingress_intrinsic_metadata_t (64b) + the phase-0
+    -- port-metadata region are PREPENDED to the wire and EXTRACTED by the program's
+    -- parser (the faithful TofinoIngressParser shape); the parser→writeBus plumbing
+    -- then carries the extracted header to the control. We seed the bus only to
+    -- BUILD the prefix (its FieldFills synthesize ingress_port etc.); the parser
+    -- overwrites it on extract. The control-side buses (from_parser / for_tm /
+    -- for_deparser) are never on the wire and are seeded as bus cells.
     setBusValid busIgMd
-    setBusValid busEgMd
-    -- Ingress: seed inputs + output-metadata initials, then parse → control → deparse.
-    mapM_ seedBus [ busIgMd, busIgFromPrsr, busIgForTm, busIgForDprsr ]
+    seedBus busIgMd
+    pms   <- portMetadataSize
+    igPfx <- intrinsicBV busIgMd
+    prependBits (bvConcat igPfx (bvOfWidth pms 0))
+    mapM_ seedBus [ busIgFromPrsr, busIgForTm, busIgForDprsr ]
     _ <- runStage igPrsr
     _ <- runStage ig
     seedDeparseBuffer wIngress
@@ -288,11 +484,15 @@ driveTna stages emitBounds = case leaves stages of
     epIngress <- getEmitted
     portBV     <- busFieldBV busIgForTm    "ucast_egress_port"
     igDropCtl  <- busFieldBV busIgForDprsr "drop_ctl"
-    -- Egress: re-parse the ingress-emitted packet; egress_port input is the
-    -- forwarded port. Seed egress buses, then parse → control → deparse.
+    -- Egress: re-parse the ingress-emitted packet with egress_intrinsic_metadata_t
+    -- prepended (egress_port = the forwarded unicast port). No phase-0 at egress.
     mrgModify' @mode (\c -> c { rtPacket = packetOf epIngress })
-    mapM_ seedBus [ busEgMd, busEgFromPrsr, busEgForDprsr, busEgForOport ]
+    setBusValid busEgMd
+    seedBus busEgMd
     setBusField busEgMd "egress_port" (VBits (toSym True) portBV)
+    egPfx <- intrinsicBV busEgMd
+    prependBits egPfx
+    mapM_ seedBus [ busEgFromPrsr, busEgForDprsr, busEgForOport ]
     _ <- runStage egPrsr
     _ <- runStage eg
     seedDeparseBuffer wEgress
@@ -330,6 +530,28 @@ driveTna stages emitBounds = case leaves stages of
       case [ mbFields b | b <- asMetaSchema (tmArch (scTarget sc)), mbStruct b == bus ] of
         (fs : _) -> seedMetaFields bus fs
         []       -> interpError ("ArchDriver TnaExt: " ++ bus ++ " schema missing from the arch model")
+
+    -- The arch's phase-0 / port-metadata region width in bits.
+    portMetadataSize :: EvalI mode Int
+    portMetadataSize = do
+      sc <- currentStaticEnv @mode
+      maybe (interpError "ArchDriver TnaExt: the TNA arch model carries no PORT_METADATA_SIZE")
+            mrgReturn (asPortMetadataSize (tmArch (scTarget sc)))
+
+    -- Serialize a seeded intrinsic-metadata bus header to its wire bits.
+    intrinsicBV :: String -> EvalI mode (U.GetSomeWordN mode)
+    intrinsicBV bus = do
+      v <- readVarCell bus
+      mb <- serializeValueBV v
+      maybe (interpError ("ArchDriver TnaExt: " ++ bus ++ " serialized to zero width")) mrgReturn mb
+
+    -- Prepend bits ahead of the packet (MSB-first ⇒ read first); cursor stays put
+    -- (0 at parse entry), wire length grows by the prefix width.
+    prependBits :: U.GetSomeWordN mode -> EvalI mode ()
+    prependBits prefix = mrgModify' @mode $ \c ->
+      let pkt = rtPacket c
+      in c { rtPacket = pkt { bits    = bvConcat prefix (bits pkt)
+                            , wireLen = wireLen pkt + fromIntegral (someBVWidth prefix) } }
 
     -- The egress-re-parsed packet: emitted headers followed by the unparsed tail.
     packetOf :: EmittedPacket mode -> Packet mode

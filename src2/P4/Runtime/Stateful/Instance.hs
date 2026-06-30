@@ -11,10 +11,10 @@
 -- arch-resolved 'CellShape' (kind-specific cell metadata: register
 -- size + optional initial value, counter / meter indexing + representation).
 --
--- Lives in a sibling module to 'Runtime.Stateful.Types' rather than alongside
+-- Lives in a sibling module to 'Foundation.Stateful' rather than alongside
 -- 'Carrier' because @CellShape@ references @Value 'C@ (for the
 -- compile-time-evaluated register @initial_value@) and 'Runtime.Value' already
--- depends on 'Runtime.Stateful.Types' — so this is the only direction the
+-- depends on 'Foundation.Stateful' — so this is the only direction the
 -- import can go without forming a cycle.
 module Runtime.Stateful.Instance
   ( ExternInstance(..)
@@ -25,14 +25,14 @@ module Runtime.Stateful.Instance
 import GHC.Generics (Generic)
 import Grisette.Unified (EvalModeTag(..))
 
-import Runtime.Stateful.Types
+import Foundation.Stateful
   ( Carrier
   , CounterRepr
   , Indexing(..)
   , MeterMode
   , StatefulKind
   )
-import Runtime.Type (ValType)
+import Foundation.Type (ValType, CPName(..))
 import Runtime.Value (Value)
 
 -- | Arch-resolved kind-specific cell metadata.
@@ -61,6 +61,7 @@ data ExternInstance = ExternInstance
   { eiCarrier  :: !Carrier
   , eiKind     :: !StatefulKind
   , eiName     :: !String       -- P4 surface name (P4.Surface.Ast.Name = String)
+  , eiCPName   :: !CPName
   , eiTypeArgs :: ![ValType]       -- saturated type arguments (e.g. register's @<T>@)
   , eiShape    :: !CellShape
   }

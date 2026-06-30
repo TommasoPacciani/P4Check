@@ -25,8 +25,8 @@ import Runtime.Env
 import Runtime.Monad
   ( ControlAbort(..), StepLabel(..), catchControl, get, localEvalContext, mrgModify'
   , throwControl, traceNodeLabeled )
-import Runtime.Type (P4Error(..), P4ErrorName(..))
-import Runtime.Value (Value(..))
+import Foundation.Type (P4Error(..), P4ErrorName(..))
+import Runtime.Value (Value(..), Bound, defaultPacketCapacityBytes)
 
 -- | Build a parser-instance callee: bind the apply parameters in a fresh scope,
 -- run the state machine with the parser's locals visible (static scoping), and
@@ -41,7 +41,7 @@ import Runtime.Value (Value(..))
 -- 'mkCallee', but its body is a 'D.PState' machine rather than a 'S.Block'.
 mkParserCalleeWith :: forall x mode. EvalCStep mode
                    => EvalOps x mode
-                   -> ([D.CParam] -> [Value mode] -> EvalI mode ())
+                   -> ([D.CParam] -> [Bound mode] -> EvalI mode ())
                    -> ([D.Decl x] -> EvalI mode ())
                    -> ([D.CParam] -> EvalI mode [Maybe (Value mode)])
                    -> BoundScope mode             -- ^ defining scope to reinstate
@@ -84,7 +84,8 @@ runParserStateMachineWith :: forall x mode. EvalCStep mode
                           -> D.ParserDef x
                           -> EvalI mode ()
 runParserStateMachineWith ops resolveSub pd = do
-  fuel0 <- either interpError (mrgReturn . pbFuel) (parserBound resolveSub pd)
+  fuel0 <- either interpError (mrgReturn . pbFuel)
+             (parserBound (defaultPacketCapacityBytes * 8) resolveSub pd)
   step fuel0 "start"
   where
     evalExpr = eoExpr ops

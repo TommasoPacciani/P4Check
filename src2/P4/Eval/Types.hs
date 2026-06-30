@@ -13,7 +13,7 @@ import qualified Core as C
 import qualified Grisette.Unified as U
 import qualified Surface.Ast as CA
 import Runtime.Env (Callable, EvalCStep, EvalI, Loc)
-import Runtime.Value (Value)
+import Runtime.Value (Value, Bound)
 
 -- | Evaluate this architecture's extern grammar (the @x@ filling 'Core.EArch').
 -- The eval-side mirror of 'Elaborate.ArchElab'. An instance evaluates its
@@ -56,7 +56,7 @@ data EvalOps x mode = EvalOps
   , eoResolveLValue :: C.Expr x -> EvalI mode (LRef mode)
   , eoReadLRef :: LRef mode -> EvalI mode (Value mode)
   , eoWriteLRef :: LRef mode -> Value mode -> EvalI mode ()
-  , eoResolveArg :: C.Expr x -> EvalI mode (Either (Value mode) (LRef mode))
-  , eoCallWithArgs :: Callable mode -> [Either (Value mode) (LRef mode)]
+  , eoResolveArg :: C.Expr x -> EvalI mode (Either (Bound mode) (LRef mode))
+  , eoCallWithArgs :: Callable mode -> [Either (Bound mode) (LRef mode)]
                    -> EvalI mode (Value mode)
   }

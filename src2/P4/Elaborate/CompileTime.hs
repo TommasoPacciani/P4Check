@@ -30,7 +30,7 @@ import           Data.Maybe (fromMaybe)
 import           Grisette (bv, unarySomeBV)
 import           Grisette.Unified (EvalModeTag(..))
 import qualified Surface.Ast as P4
-import           Runtime.Type (VType(..), ValType, P4ErrorName(..))
+import           Foundation.Type (VType(..), ValType, P4ErrorName(..))
 import           Runtime.Value (Value(..))
 import           Runtime.Value.Conversion (valueToType)
 import qualified Runtime.ValueOps as VO

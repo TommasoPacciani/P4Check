@@ -34,7 +34,7 @@ import Grisette hiding ((.==), (./=), width)
 import qualified Grisette as G
 import Grisette.Unified
 import qualified Grisette.Unified as U
-import Runtime.Type
+import Foundation.Type
 import Runtime.Value
 import Runtime.Value.Conversion (someBVToInteger)
 import Runtime.Monad

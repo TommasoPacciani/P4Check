@@ -15,7 +15,7 @@ import Grisette (bv, con, toSym, mrgReturn, symNot, freshString, (.&&))
 
 import Core (Expr, Ref)
 import Core (renderFQN, CParam(..))
-import Runtime.Type (VType(..), ExprTy(..), InterpError(AssumptionViolated))
+import Foundation.Type (VType(..), ExprTy(..), InterpError(AssumptionViolated))
 import Runtime.Value (Value(..), Packet(..), EmittedPacket(..), OutCopy(..), PacketPath(..))
 import Runtime.Value.Conversion (someBVEqInt, vBitsToSymInteger, intToSomeBV, someBVToInteger)
 import Runtime.Object (ObjectId)
@@ -27,7 +27,7 @@ import Runtime.Ops (toIdent, someBVWidth)
 import Runtime.Packet (emittedPacketCursor)
 import Runtime.Fresh (freshDefinedValueFromType)
 import Runtime.Context (currentControlPlaneInput, currentStaticEnv)
-import Runtime.Stateful.Types (CounterRepr(..), MeterMode(..))
+import Foundation.Stateful (CounterRepr(..), MeterMode(..))
 import Runtime.Monad (mrgModify', get, put, localEvalContext, askEvalContext, throwRealError)
 import Runtime.Env
   ( EvalCStep, EvalI, interpError, RuntimeState, rtPacket
@@ -49,7 +49,7 @@ import Arch.Model
   , readBusField, setBusField, busFieldBV, seedDeparseBuffer, getEmitted, bvOfWidth
   , staticallyDead, snapshotPreserved, restorePreserved, seedMetaFields, recordParserError )
 import Runtime.Target (asMetaSchema, tmArch, MetaBus(..), MetaField(..), FieldFill(..))
-import Arch.ArchState (PreservedMeta(..), emptyPreservedMeta)
+import Runtime.ArchState (PreservedMeta(..), emptyPreservedMeta)
 import Data.Proxy (Proxy(..))
 import Data.Data (Data)
 

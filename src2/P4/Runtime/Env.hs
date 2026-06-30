@@ -42,6 +42,7 @@ module Runtime.Env
   , ChecksumObject(..)
   , ChecksumDepositTarget(..)
   , StaticContext(..)
+  , ObjectDenotation(..)
   , ExternType(..)
   , ExternMethod(..)
   , ExternParam(..)
@@ -50,6 +51,7 @@ module Runtime.Env
   , CallExit(..)
   , TableDenotation(..)
   , TableShape(..)
+  , TableAction(..)
   , CPInputModel(..)
   , ActionLifetime(..)
   , DirectCounterSite(..)
@@ -85,6 +87,9 @@ module Runtime.Env
   , ValueSetRules(..)
   , ValueSetEntry(..)
   , ControlPlaneState(..)
+  , MeterParams(..)
+  , MeterConfig(..)
+  , lookupMeterConfig
   , initialControlPlane
   , PersistentState(..)
     -- * Control-plane configuration
@@ -103,6 +108,7 @@ module Runtime.Env
   , defaultMaxEmits
     -- * Variable Operations
   , addVar
+  , allocValue
   , addCompileTimeVar
   , addAlias
   , varValues
@@ -156,18 +162,18 @@ import Grisette
 import Grisette.Unified
 import qualified Grisette.Unified as U
 
-import Runtime.Type
+import Foundation.Type
 import Runtime.Value
 import Runtime.Object
 import Runtime.Monad
-import Runtime.Stateful.Types
+import Foundation.Stateful
 import Runtime.Stateful.Lane (StatefulObject)
 import Runtime.Stateful.Instance (ExternInstance(..))
 import Runtime.Target (DirectCounterSite(..), TargetModel)
 
 import qualified Surface.Ast as P4
-import Arch.ArchState (ArchState(..), emptyArchState)
-import Core (StageNode, KeyMatchKind, Ref, refScope, refName, RefScope(..))
+import Runtime.ArchState (ArchState(..), emptyArchState)
+import Foundation.Ref (StageNode, KeyMatchKind, Ref, refScope, refName, RefScope(..))
 
 -- | Throw an interpreter error with proper merging for symbolic mode.
 interpError :: forall mode context state a. EvalMode mode
@@ -297,7 +303,7 @@ data ObjectGraph = ObjectGraph
 -- termination path — including @exit@/@reject@ — driven by this list; the invoker
 -- then re-raises a propagating abort ('Exited'/'Rejected') after copy-out.
 type Callable (mode :: EvalModeTag) =
-  [Value mode] -> EvalI mode (CallExit mode, [Maybe (Value mode)])
+  [Bound mode] -> EvalI mode (CallExit mode, [Maybe (Value mode)])
 
 -- | How a callable terminated, threaded back to the invoker so it can apply
 -- copy-out (P4 §6.8) on every exit path and then re-raise a propagating abort.
@@ -327,13 +333,27 @@ data TableDenotation (mode :: EvalModeTag) = TableDenotation
   , tdApply :: !(String -> EvalI mode (Value mode))   -- ^ data-plane facet: run the match-action at a call site
   }
 
+-- | One action selectable by a table, pairing its two names explicitly so no
+-- consumer has to guess which spelling it holds: 'taIdentity' is the
+-- fully-qualified identity name (the action decl key and the installed
+-- 'C.Ref'); 'taControlName' is the fully-qualified control-plane name a
+-- controller addresses. They differ once @\@name@ or direct invocation is in
+-- play; for ordinary actions they coincide.
+data TableAction = TableAction
+  { taIdentity    :: !P4.Name     -- ^ FQ identity name = action decl key / installed 'C.Ref'
+  , taControlName :: !P4.Name     -- ^ FQ control-plane name the controller addresses
+  , taParamTypes  :: ![ValType]   -- ^ directionless (control-plane) parameter types
+  } deriving (Eq, Show, Generic)
+    deriving Mergeable via (Default TableAction)
+
 -- | The control-plane–facing shape of a table: everything a controller needs to
 -- mint entries, with the program's @x@ erased. Projected from the 'Core.Table'
 -- declaration at bind time; the dual of the @apply@ closure it travels with.
 data TableShape = TableShape
-  { tsKeys    :: ![(KeyMatchKind, ValType)]   -- ^ per key column: match kind + the column's type
+  { tsControlName :: !P4.Name                 -- ^ FQ control-plane table name
+  , tsKeys    :: ![(KeyMatchKind, ValType)]   -- ^ per key column: match kind + the column's type
   , tsKeyNames :: ![Maybe P4.Name]         -- ^ per key column: source dotted-path name (for control-plane key resolution), or 'Nothing' if not a plain field path
-  , tsActions :: ![(P4.Name, [ValType])]      -- ^ per action: name + its control-plane (directionless) param types
+  , tsActions :: ![TableAction]              -- ^ per action: identity + control name + control-plane (directionless) param types
   , tsInstallable :: ![Bool]                 -- ^ per action (aligned to 'tsActions'): whether a controller may install an entry selecting it (i.e. NOT @\@defaultonly@). The abstract action-choice index ('acWhich') is constrained to these indices.
   , tsSize    :: !(Maybe Integer)          -- ^ @size@ (open-entry capacity)
   , tsLpw     :: !Bool                     -- ^ @largest_priority_wins@ (the rank convention)
@@ -466,6 +486,16 @@ data ExternType = ExternType
   , etAnns       :: !ObjectAnnotations
   } deriving (Eq, Show)
 
+-- | The runtime denotation of one instantiated object's initializer, keyed by
+-- 'ObjectId' in 'scObjectInits'. Holds the abstract-method implementations and
+-- any stateful object bound at construction (e.g. the @Register@ a TNA
+-- @RegisterAction@ is constructed over, T3-A). One per-instance record, so
+-- per-instance facts extend it rather than spawning parallel 'ObjectId' maps.
+data ObjectDenotation (mode :: EvalModeTag) = ObjectDenotation
+  { odMethods       :: AssocMap String (Callable mode)  -- ^ abstract-method bodies, by method name
+  , odBoundRegister :: Maybe StatefulSchemaId           -- ^ the @Register@ bound at construction ('Nothing' unless a RegisterAction)
+  }
+
 data StaticContext (mode :: EvalModeTag) = StaticContext
   { scProgram              :: Maybe P4.Program
   , scArchitecture         :: Maybe P4.Architecture
@@ -497,9 +527,11 @@ data StaticContext (mode :: EvalModeTag) = StaticContext
                                 -> Maybe (EvalI mode (Value mode, ArchState mode)))
   , scAfterExtract         :: Maybe (Value mode -> EvalI mode ())
   , scCallables            :: AssocMap String (Callable mode)
-  , scAbstractMethods      :: AssocMap ObjectId (AssocMap String (Callable mode))
-    -- ^ abstract-method implementations (from object initializers) keyed by the
-    -- instance's 'ObjectId' then method name, invoked via 'Eval.invokeAbstract'.
+  , scObjectInits          :: AssocMap ObjectId (ObjectDenotation mode)
+    -- ^ per-instance object-initializer denotation, keyed by the instance's
+    -- 'ObjectId': the abstract-method implementations and any stateful object
+    -- bound at construction. The single per-instance record (rather than a
+    -- parallel map per fact).
   , scTables               :: AssocMap String (TableDenotation mode)
   , scValueSets            :: AssocMap String ([(KeyMatchKind, ValType)], Integer)   -- ^ value_set name -> (per-column match schema, control-plane capacity) (§13.6)
   , scStages               :: [StageNode]                          -- ^ §18.2 resolved pipeline tree (FQN-named control/parser leaves)
@@ -528,6 +560,12 @@ data EvalContext (mode :: EvalModeTag) = EvalContext
     -- @DirectCounter.count()@ reads it to address the matched entry's cell
     -- (PSA), and the v1model apply auto-update uses the same slot. 'Nothing'
     -- outside a table-entry action (a @count()@ there is a program/driver bug).
+  , ecTime :: GetInteger mode
+    -- ^ (T2) The current packet's arrival instant — an immutable, read-only
+    -- per-packet INPUT. Supplied by the harness ('PacketInput.piTime') or, when
+    -- absent, defaulted to the step index by 'Driver.stepP4', which injects it
+    -- per step via 'localEvalContext'. The single clock spine: arch timestamp
+    -- metadata ('FromClock') and meter token refill both read it.
   , ecSnapshotSeeds :: AssocMap String (Value mode)
     -- ^ Read-only, per-run pre-seeded snapshots: the verification @forall@
     -- binders, each a frozen rigid symbolic value keyed by its snapshot name.
@@ -679,7 +717,7 @@ emptyConfigWithMaxEmits _maxEmits = U.withMode @mode
       { rtEnv = emptyEnv
       , rtStore = emptyStore
       , rtStoreScopeMarks = []
-      , rtControlPlane = ControlPlaneState (ByEntries [] []) []
+      , rtControlPlane = ControlPlaneState (ByEntries [] []) [] []
       , rtPacket = emptyPacketCursor @mode
       , rtOutputPacket = Nothing
       , rtParserError = Nothing
@@ -694,7 +732,7 @@ emptyConfigWithMaxEmits _maxEmits = U.withMode @mode
       { rtEnv = emptyEnv
       , rtStore = emptyStore
       , rtStoreScopeMarks = []
-      , rtControlPlane = ControlPlaneState (ByEntries [] []) []
+      , rtControlPlane = ControlPlaneState (ByEntries [] []) [] []
       , rtPacket = emptyPacketCursor @mode
       , rtOutputPacket = Nothing
       , rtParserError = Nothing
@@ -1343,12 +1381,44 @@ deriving via (Default (ValueSetRules mode))
   instance (Mergeable (Value mode), Mergeable (U.GetBool mode))
     => Mergeable (ValueSetRules mode)
 
+-- | A meter's rate/burst configuration. Which marker an instance uses is an
+-- architecture fact ('sbMeterAlgo'), not a control-plane choice: the controller
+-- supplies the rate numbers and the arch fact selects the constructor. All rates
+-- are tokens per @ecTime@ tick; all burst sizes are bucket caps.
+data MeterParams mode
+  = TrTCMParams   -- ^ RFC 2698 two-rate three-colour marker (committed + peak rates).
+      { mpCIR :: !(U.GetInteger mode)
+      , mpCBS :: !(U.GetInteger mode)
+      , mpPIR :: !(U.GetInteger mode)
+      , mpPBS :: !(U.GetInteger mode)
+      }
+  | SrTCMParams   -- ^ RFC 2697 single-rate three-colour marker (one rate, committed +
+                  --   excess bursts). Built only when an arch declares it; the kernel
+                  --   classifies it distinctly.
+      { mpCIR :: !(U.GetInteger mode)
+      , mpCBS :: !(U.GetInteger mode)
+      , mpEBS :: !(U.GetInteger mode)
+      }
+  deriving (Generic)
+
+deriving via (Default (MeterParams mode))
+  instance Mergeable (U.GetInteger mode) => Mergeable (MeterParams mode)
+
+-- | A configured meter's control-plane state (per meter instance; per-cell
+-- configuration is a deferred refinement). Absence means unconfigured (GREEN).
+newtype MeterConfig mode = MeterConfig { mcParams :: MeterParams mode }
+  deriving (Generic)
+
+deriving via (Default (MeterConfig mode))
+  instance Mergeable (U.GetInteger mode) => Mergeable (MeterConfig mode)
+
 -- | The live control-plane state: the table configuration ('cpsTables', the one
 -- global model) plus the value_set memberships ('cpsValueSets', carried common
 -- state read by @select@-on-value_set), threaded as state across the trace.
 data ControlPlaneState (mode :: EvalModeTag) = ControlPlaneState
   { cpsTables    :: !(CPTables mode)
   , cpsValueSets :: !(AssocMap P4.Name (ValueSetRules mode))
+  , cpsMeters    :: !(AssocMap StatefulSchemaId (MeterConfig mode))
   }
   deriving (Generic)
 
@@ -1362,8 +1432,16 @@ deriving via (Default (ControlPlaneState mode))
 -- entries model).
 initialControlPlane :: CPInputModel mode -> ControlPlaneState mode
 initialControlPlane = \case
-  CPByActions _ -> ControlPlaneState (ByActions []) []
-  CPByEntries   -> ControlPlaneState (ByEntries [] []) []
+  CPByActions _ -> ControlPlaneState (ByActions []) [] []
+  CPByEntries   -> ControlPlaneState (ByEntries [] []) [] []
+
+-- | The control-plane configuration for a meter instance, or 'Nothing' when the
+-- controller has not configured it (an unconfigured meter returns GREEN).
+lookupMeterConfig :: forall mode. (EvalMode mode, Mergeable (Config mode))
+                  => StatefulSchemaId -> EvalI mode (Maybe (MeterConfig mode))
+lookupMeterConfig sid = do
+  cfg <- get
+  mrgReturn (lookupMaybe (cpsMeters (rtControlPlane cfg)) sid)
 
 -- | A single replication target: one copy to a port with its replica id and
 -- class-of-service. Backs both multicast-group members and clone/mirror-session

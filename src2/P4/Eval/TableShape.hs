@@ -6,11 +6,13 @@ module Eval.TableShape
   , resolveEntryPriorities
   ) where
 
-import Data.Maybe (fromMaybe, isNothing)
+import Control.Applicative ((<|>))
+import Data.Maybe (fromMaybe, isNothing, isJust)
 
 import qualified Core as C
 import qualified Core as D
 import Runtime.Env (TableShape(..))
+import Runtime.Target (EntryAnnPriority(..))
 
 -- | A table's ranking regime — how the winner among several matching entries is
 -- determined (PSA "Match kinds"; P4-16 §14.2.1.4.1). A @range@/@ternary@/
@@ -42,10 +44,24 @@ tableRegime ts =
 -- higher immutable entry, if any, always wins). @lpw@ is the table's
 -- 'largest_priority_wins' property; it is shared by the data-plane apply (const
 -- and concrete rows) and the control-plane seeding of program @entries@.
-resolveEntryPriorities :: forall x. Bool -> [D.Entry x] -> [Integer]
-resolveEntryPriorities lpw entries =
-  let n = length entries
-      specified = [ D.enPriority e >>= constIntOf | e <- entries ]
+resolveEntryPriorities :: forall x. Bool -> EntryAnnPriority -> [D.Entry x] -> [Integer]
+resolveEntryPriorities lpw annPol entries =
+  let -- The bmv2 @priority annotation is non-standard and ranks
+      -- smallest-numerical-wins (p4c/simple_switch), opposite to the spec
+      -- 'largest_priority_wins' convention. When it is honored and actually
+      -- present, it governs this table's initial-entry order — so the effective
+      -- direction is smallest-wins regardless of the table's @lpw@.
+      honoringAnn = annPol == HonorEntryAnnPriority
+                    && any (isJust . D.enAnnPriority) entries
+      lpw' = not honoringAnn && lpw
+      n = length entries
+      specified = [ effPrio e >>= constIntOf | e <- entries ]
+      -- A source entry's effective priority: under the bmv2-JSON family the
+      -- @\@priority(N)@ annotation wins when present; otherwise (and on every
+      -- other target) only the spec @priority=@ value participates.
+      effPrio e = case annPol of
+        HonorEntryAnnPriority  -> D.enAnnPriority e <|> D.enPriority e
+        IgnoreEntryAnnPriority -> D.enPriority e
       constIntOf e = case C.eNode e of
         C.ELit (C.LInt v) -> Just v
         C.ECoerce inner   -> constIntOf inner
@@ -54,13 +70,13 @@ resolveEntryPriorities lpw entries =
       fillRest p (s : ss) =
         let p' = case s of
               Just v  -> v
-              Nothing -> p + (if lpw then -1 else 1)
+              Nothing -> p + (if lpw' then -1 else 1)
         in p' : fillRest p' ss
       prio
         | all isNothing specified =
-            if lpw then map fromIntegral [n, n - 1 .. 1]
-                   else map fromIntegral [1 .. n]
+            if lpw' then map fromIntegral [n, n - 1 .. 1]
+                    else map fromIntegral [1 .. n]
         | otherwise = case specified of
             []        -> []
             (s0 : ss) -> let p0 = fromMaybe 1 s0 in p0 : fillRest p0 ss
-  in if lpw then prio else map negate prio
+  in if lpw' then prio else map negate prio

@@ -16,10 +16,10 @@ import qualified Core as D
 import qualified Core as S
 import Surface.Ast (Location)
 import Runtime.Env
-  ( Callable, EvalCStep, EvalContext(..), EvalI, TableDenotation(..), TableShape(..)
+  ( Callable, EvalCStep, EvalContext(..), EvalI, TableDenotation(..), TableShape(..), TableAction(..)
   , ecStatic, scCallables, scTables )
 import Runtime.Monad (StepLabel(..), traceNodeLabeled)
-import Runtime.Type (ExprTy(..), ValType)
+import Foundation.Type (ExprTy(..), ValType)
 import Runtime.Value (Value)
 
 data BindOps x mode = BindOps
@@ -105,9 +105,10 @@ bindDecl ops scope byName (D.DParser p) =
                   (boParserCallee ops scope byName (D.prsParams p) p)) ] []
 bindDecl ops _ byName (D.DTable t) =
   let shape = TableShape
-        { tsKeys    = [ (D.tkMatchKind k, exprVT (D.tkExpr k)) | k <- D.tblKeys t ]
+        { tsControlName = C.cpnName (D.tblCPName t)
+        , tsKeys    = [ (D.tkMatchKind k, exprVT (D.tkExpr k)) | k <- D.tblKeys t ]
         , tsKeyNames = [ keyName k | k <- D.tblKeys t ]
-        , tsActions = [ (D.refName (D.arName ar), dataParams (D.refName (D.arName ar))) | ar <- D.tblActions t ]
+        , tsActions = map mkTA (D.tblActions t)
         , tsInstallable = map not (D.tblActionDefaultOnly t)
         , tsSize    = D.tblSize t
         , tsLpw     = D.tblLargestPriorityWins t
@@ -116,21 +117,19 @@ bindDecl ops _ byName (D.DTable t) =
             Just (D.ImplActionSelector s) -> implPool (D.refName s) 1
             Nothing                       -> Nothing
         }
-      dataParams n = [ ctVT (D.cpType p) | Just (D.DAction a) <- [lookup n byName]
-                                  , p <- D.actParams a, isNothing (D.cpDir p) ]
-      keyName k = case D.tkControlPlaneName k of
-        Just n  -> Just n
-        Nothing -> keyPath (D.tkExpr k)
-      -- The source dotted-path of a key expression (e.g. @hdr.ipv4.dstAddr@), the
-      -- name a control-plane entry references the column by when no @name@
-      -- annotation is present. 'Nothing' for non-field expressions (stack
-      -- subscripts, slices) — the control-plane key resolver fails loud on those
-      -- rather than mis-aligning a column.
-      keyPath e = case C.eNode e of
-        C.EName (C.BVar n)   -> Just n
-        C.EName (C.BConst n) -> Just n
-        C.EField b f         -> (\p -> p ++ "." ++ f) <$> keyPath b
-        _                    -> Nothing
+      -- Pair each table action's identity (the installed 'C.Ref') with the
+      -- referenced action decl's FQ control name and directionless params. A
+      -- miss means the table's action set and the decl set disagree — a real
+      -- invariant break, so fail loud (never a defaulted name/type list).
+      mkTA ar =
+        let idn = D.refName (D.arName ar)
+        in case lookup idn byName of
+             Just (D.DAction a) ->
+               TableAction idn (C.cpnName (D.actCPName a))
+                           [ ctVT (D.cpType p) | p <- D.actParams a, isNothing (D.cpDir p) ]
+             _ -> error ("Eval.Bind: table action '" ++ idn
+                         ++ "' has no in-scope action decl")
+      keyName k = C.cpnName <$> D.tkCPName k
       implPool impl argIdx
         | Just (D.DInstance inst) <- lookup impl byName
         , let args = D.instArgs inst

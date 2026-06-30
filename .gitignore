@@ -1,0 +1,52 @@
+# Local agent/workspace metadata
+AGENTS.md
+.agents/
+.claude/
+.codex
+.docs/
+.home/
+.plans/
+.skills/
+.haskell-skills/
+
+# Alternate git directories and local hooks
+.git2/
+.gitold/
+.githooks/
+
+# Session worktrees and the symlinked standalone planning repo (see WORKFLOW.md)
+worktrees/
+/plans
+
+# Local Cabal/Haskell build output
+.cabal/
+.cabal-home/
+dist-newstyle/
+dist-haddock/
+*.hi
+*.o
+*.dyn_hi
+*.dyn_o
+*.prof
+*.aux
+*.hp
+*.eventlog
+*.tix
+.hpc/
+
+# Python/runtime caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated local docs/build outputs
+docs/*.aux
+docs/*.log
+docs/*.pdf
+
+# Local scratch/output files
+/tmp/output-*
+*.log
+
+docs/
+actions/

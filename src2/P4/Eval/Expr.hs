@@ -43,9 +43,9 @@ import Runtime.Packet
   , readPacketValueWithVarbit_, advanceWidth_, findVarbitMaxWidth, shiftBitsUp )
 import Runtime.Stateful (lookupStatefulSchema)
 import Runtime.Stateful.Instance (eiName)
-import Runtime.Stateful.Types (unStatefulSchemaId)
+import Foundation.Stateful (unStatefulSchemaId)
 import Runtime.Target (UndefSite(..))
-import Runtime.Type
+import Foundation.Type
   ( ExprTy(..), InterpError(AssumptionViolated), P4Error(..), P4ErrorName(..)
   , VType(..), ValType )
 import Runtime.Value (Header(..), Value(..), conjoinLeafDef)
@@ -113,6 +113,11 @@ evalExprWith ops (C.Expr ann node) = case node of
   -- never a runtime value: the driver consumes it structurally. Reaching it in
   -- value evaluation is a bug, so fail loud rather than fabricate a value.
   C.EInstance n -> interpError ("Eval: EInstance '" ++ n ++ "' is a compile-time object reference, not a runtime value")
+
+  -- A packet reference is a handle, not a value: it is consumed only in argument
+  -- position ('resolveArg' -> 'BHandle (HPacket role)'). Reaching value evaluation
+  -- means a packet leaked into a value context, which the elaborator prevents.
+  C.EPacket role -> interpError ("Eval: a packet handle (" ++ show role ++ ") is not a runtime value")
 
   -- An inline instantiation is likewise a compile-time object handle, consumed
   -- by the §18.2 instance-graph evaluator; it never reaches value evaluation.
@@ -361,12 +366,16 @@ evalExprWith ops (C.Expr ann node) = case node of
           seed <- eiName <$> lookupStatefulSchema @mode sid
           directCounterCountById @mode seed sid
           mrgReturn VVoid
-    SMeterExecute schema idxE -> do
+    SMeterExecute schema mIdxE mColE -> do
       let sid = C.schemaIdOf schema
-      idx  <- evalExpr idxE
-      seed <- eiName <$> lookupStatefulSchema @mode sid
-      w    <- meterColorWidth ty
-      meterExecuteById @mode seed sid idx w
+      case mIdxE of
+        Just idxE -> case mColE of
+          Nothing -> do
+            idx <- evalExpr idxE
+            ord <- meterExecuteById @mode sid idx
+            meterColorValue @mode ty ord
+          Just _  -> interpError "meter execute: colour-aware execute(index, pre-colour) is wired with the value-returning meter forms in a later part"
+        Nothing -> interpError "meter execute: direct (table-owned) meter cells are modeled in a later slice"
     SDirectMeterRead schema -> do
       let sid = C.schemaIdOf schema
       w <- meterColorWidth ty
@@ -433,6 +442,29 @@ meterColorWidth = \case
   TVal (TBits w)                    -> mrgReturn (fromInteger w)
   TVal (TEnum _ _ (Just (TBits w))) -> mrgReturn (fromInteger w)
   t -> interpError $ "Eval: meter color type must be bit<W> or a bit-backed enum, got: " ++ show t
+
+-- | Resolve a meter result's colour ordinal (0 = Green, 1 = Yellow, 2 = Red) to
+-- the on-the-wire value of its result type: a serializable-enum result (PSA/PNA
+-- @*_MeterColor_t@) maps each ordinal to the enum member's value by name; a bare
+-- @bit<W>@ result (v1model @execute_meter@) carries the ordinal directly. The
+-- code is widened to the result type's width.
+meterColorValue :: forall mode. EvalConfig mode
+                => ExprTy -> GetInteger mode -> EvalI mode (Value mode)
+meterColorValue ty ord = do
+  w    <- meterColorWidth ty
+  code <- case ty of
+    TVal (TEnum _ members _) ->
+      let memberCode nm = maybe (interpError ("Eval: meter result enum has no '" ++ nm ++ "' member"))
+                                (\v -> mrgReturn (toSym v :: GetInteger mode))
+                                (lookup nm members)
+      in do g <- memberCode "GREEN"
+            y <- memberCode "YELLOW"
+            r <- memberCode "RED"
+            mrgReturn (U.mrgIf @mode (ord U..== litI 0) g (U.mrgIf @mode (ord U..== litI 1) y r))
+    TVal (TBits _) -> mrgReturn ord
+    t              -> interpError ("Eval: meter result type must be bit<W> or a bit-backed enum, got: " ++ show t)
+  mrgReturn (VBits (toSym True) (intToSomeBV @mode (toInteger w) code))
+  where litI n = toSym (n :: Integer) :: GetInteger mode
 
 -- | The value type carried by a node annotation. Table keys, params, and other
 -- value positions are value-typed by elaboration; a non-value here is a broken

@@ -24,19 +24,21 @@ module Elaborate.InstanceGraph
   ) where
 
 import           Control.Monad (zipWithM_)
-import           Control.Monad.State.Strict (StateT, runStateT, get, put, modify', lift)
+import           Control.Monad.State.Strict (StateT, runStateT, get, put, lift)
 import           Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import           Data.Set (Set)
+import qualified Data.Set as Set
 import           Data.Maybe (mapMaybe)
 
 import           Surface.Ast (Name, Location)
-import           Runtime.Type (TArg)
+import           Foundation.Type (TArg)
 import           Data.Void (Void)
 import           Runtime.Object (ObjectId(..))
 import qualified Core as C
 import           Core
-  ( FQN(..), Program(..), Decl(..), Control(..), ParserDef(..), Package(..)
-  , Instance(..), CParam(..), StageNode(..) )
+  ( FQN(..), renderFQN, Program(..), Decl(..), Control(..), ParserDef(..), Package(..)
+  , Instance(..), CParam(..), StageNode(..), CPName(..) )
 
 -- | The kind of a graph node. Packages are transparent and never become nodes.
 data InstKind = IKControl | IKParser | IKExtern
@@ -47,7 +49,12 @@ data InstKind = IKControl | IKParser | IKExtern
 -- args). Child /instances/ are their own nodes; 'inCtorArgs' is retained for
 -- later passes (extern ctor values, per-instance schema derivation).
 data InstanceNode x = InstanceNode
-  { inFQN      :: !FQN
+  { inFQN        :: !FQN
+    -- ^ identity FQN (binder path): 'igNodes' key, 'ObjectId' anchor, decl
+    -- naming and 'substRefs' prefix.
+  , inControlFQN :: !FQN
+    -- ^ control-plane FQN (@name path): the control-plane addressing and
+    -- collision domain, distinct from the identity path.
   , inObjectId :: !ObjectId
   , inKind     :: !InstKind
   , inTypeHead :: !Name
@@ -73,6 +80,16 @@ data InstanceGraph x = InstanceGraph
 -- | Walk state: accumulated nodes (keyed by FQN) and the next fresh 'ObjectId'.
 type Walk x = StateT (Map FQN (InstanceNode x), Int) (Either String)
 
+-- | The descending position in the instance tree: the two parallel name paths
+-- (identity binder path and control-plane @name path) and the cycle frontier
+-- (type heads currently expanding). Bundled into one value so the identity and
+-- control paths cannot be transposed at a call site.
+data Frame = Frame
+  { frIdentity :: ![Name]      -- ^ binder path -> 'inFQN'
+  , frControl  :: ![Name]      -- ^ @name path  -> 'inControlFQN'
+  , frOnPath   :: !(Set Name)  -- ^ type heads currently expanding (cycle guard)
+  }
+
 evalInstanceGraph :: forall x. Program x -> Either String (InstanceGraph x)
 evalInstanceGraph (Program _ _ decls) = do
     mainI <- maybe (Left "InstanceGraph: program has no 'main' instantiation") Right
@@ -83,7 +100,7 @@ evalInstanceGraph (Program _ _ decls) = do
     -- starts past these so block-local (generative) nodes never collide.
     let topLevelObjects = Map.fromList (zip (Map.keys insts) (map ObjectId [0 ..]))
     (_, (nodes, _)) <- runStateT
-                         (mapM_ (walkPkgArg topLevelObjects []) (instArgs mainI))
+                         (mapM_ (walkPkgArg topLevelObjects (Frame [] [] Set.empty)) (instArgs mainI))
                          (Map.empty, Map.size insts)
     assertCanonicalObjects topLevelObjects nodes
     pure (InstanceGraph nodes (mapMaybe stageOf (instArgs mainI)) topLevelObjects)
@@ -119,51 +136,81 @@ evalInstanceGraph (Program _ _ decls) = do
       Nothing  -> lift (Left ("instance graph: named top-level instance '" ++ n
                               ++ "' has no canonical object id (pre-pass missed it)"))
 
+    -- Identity uniqueness (no silent overwrite): every node's identity FQN is
+    -- unique. Binders are unique by construction (declared locals are
+    -- name-checked; synthetic direct-invocation binders are per-site fresh), so
+    -- a collision is a synthesis bug, not a program error — fail loud.
     record :: InstanceNode x -> Walk x ()
-    record node = modify' (\(m, n) -> (Map.insert (inFQN node) node m, n))
+    record node = do
+      (m, n) <- get
+      case Map.lookup (inFQN node) m of
+        Just _  -> lift (Left ("instance graph: duplicate identity FQN '"
+                               ++ renderFQN (inFQN node) ++ "' (binder synthesis bug)"))
+        Nothing -> put (Map.insert (inFQN node) node m, n)
 
-    -- Register an instance (with its already-decided id) at 'path' and recurse:
-    -- in-block instances by bound name, inline ctor-arg instances by formal
-    -- parameter name. Block-local children are generative (fresh ids); a named
-    -- top-level instance argument reuses its canonical id.
-    register :: Map Name ObjectId -> ObjectId -> [Name] -> Name -> [TArg Void] -> [C.Expr x] -> [Decl x] -> Location -> Walk x ()
-    register tlos oid path th targs args inits loc = do
-      let fqn = FQN path
-      case (Map.lookup th controls, Map.lookup th parsers) of
+    -- Advance into type head 'th': push it onto the cycle frontier, or fail
+    -- loud if it is already expanding on this path (an instantiation cycle).
+    -- Newly reachable via direct invocation: a control's apply body can
+    -- instantiate-and-apply its own type.
+    enter :: Name -> Frame -> Walk x Frame
+    enter th fr
+      | th `Set.member` frOnPath fr =
+          lift (Left ("instance graph: recursive instantiation through '" ++ th
+                      ++ "' (cycle: " ++ show (Set.toList (frOnPath fr)) ++ ")"))
+      | otherwise = pure fr { frOnPath = Set.insert th (frOnPath fr) }
+
+    -- Register an instance (with its already-decided id) at frame 'fr' and
+    -- recurse. 'fr' already carries this node's identity/control paths; 'enter'
+    -- advances the cycle frontier before descending so children inherit it.
+    register :: Map Name ObjectId -> Frame -> ObjectId -> Name -> [TArg Void] -> [C.Expr x] -> [Decl x] -> Location -> Walk x ()
+    register tlos fr oid th targs args inits loc =
+      let node k = InstanceNode (FQN (frIdentity fr)) (FQN (frControl fr)) oid k th targs args inits loc
+      in case (Map.lookup th controls, Map.lookup th parsers) of
         (Just c, _) -> do
-          record (InstanceNode fqn oid IKControl th targs args inits loc)
-          mapM_ (inBlock tlos path) (ctrlLocals c)
-          zipWithM_ (ctorArg tlos path) (ctrlCtorParams c) args
+          fr' <- enter th fr
+          record (node IKControl)
+          mapM_ (inBlock tlos fr') (ctrlLocals c)
+          zipWithM_ (ctorArg tlos fr') (ctrlCtorParams c) args
         (_, Just p) -> do
-          record (InstanceNode fqn oid IKParser th targs args inits loc)
-          mapM_ (inBlock tlos path) (prsLocals p)
-          zipWithM_ (ctorArg tlos path) (prsCtorParams p) args
+          fr' <- enter th fr
+          record (node IKParser)
+          mapM_ (inBlock tlos fr') (prsLocals p)
+          zipWithM_ (ctorArg tlos fr') (prsCtorParams p) args
         _           ->
-          record (InstanceNode fqn oid IKExtern th targs args inits loc)   -- extern leaf
+          record (node IKExtern)   -- extern leaf: no descent
 
-    inBlock :: Map Name ObjectId -> [Name] -> Decl x -> Walk x ()
-    inBlock tlos path (DInstance i) = do
+    inBlock :: Map Name ObjectId -> Frame -> Decl x -> Walk x ()
+    inBlock tlos fr (DInstance i) = do
       oid <- fresh                                    -- block-local: generative
-      register tlos oid (path ++ [instName i]) (instTypeHead i) (instTypeArgs i) (instArgs i) (instInit i) (instLoc i)
+      let cp  = instCPName i
+          fr' = fr { frIdentity = frIdentity fr ++ [instName i]
+                   , frControl  = if cpnAbsolute cp then [cpnName cp]
+                                  else frControl fr ++ [cpnName cp] }
+      register tlos fr' oid (instTypeHead i) (instTypeArgs i) (instArgs i) (instInit i) (instLoc i)
     inBlock _ _ _ = pure ()
 
-    ctorArg :: Map Name ObjectId -> [Name] -> CParam -> C.Expr x -> Walk x ()
-    ctorArg tlos path param arg = case resolveExpr arg of
+    ctorArg :: Map Name ObjectId -> Frame -> CParam -> C.Expr x -> Walk x ()
+    ctorArg tlos fr param arg = case resolveExpr arg of
       Just (mname, th, targs, cargs, inits, loc) -> do
         oid <- idFor tlos mname
-        register tlos oid (path ++ [cpName param]) th targs cargs inits loc
+        let fr' = fr { frIdentity = frIdentity fr ++ [cpName param]
+                     , frControl  = frControl fr ++ [cpName param] }
+        register tlos fr' oid th targs cargs inits loc
       Nothing                             -> pure ()    -- a value ctor arg (e.g. a register size)
 
-    -- An argument to a package: packages are transparent (no FQN component); a
-    -- control/parser/extern argument roots its FQN at its type name.
-    walkPkgArg :: Map Name ObjectId -> [Name] -> C.Expr x -> Walk x ()
-    walkPkgArg tlos prefix arg = case resolveExpr arg of
+    -- An argument to a package: packages are transparent (no component on
+    -- either path); a control/parser/extern argument roots both paths at its
+    -- type name.
+    walkPkgArg :: Map Name ObjectId -> Frame -> C.Expr x -> Walk x ()
+    walkPkgArg tlos fr arg = case resolveExpr arg of
       Nothing -> pure ()
       Just (mname, th, targs, args, inits, loc)
-        | Map.member th packages -> mapM_ (walkPkgArg tlos prefix) args
+        | Map.member th packages -> mapM_ (walkPkgArg tlos fr) args
         | otherwise              -> do
             oid <- idFor tlos mname
-            register tlos oid (prefix ++ [th]) th targs args inits loc
+            let fr' = fr { frIdentity = frIdentity fr ++ [th]
+                         , frControl  = frControl fr ++ [th] }
+            register tlos fr' oid th targs args inits loc
 
     -- Canonical-identity invariant (fault 2, no silent fallback): no source
     -- instance name maps to two distinct identities. With 'idFor' reusing the

@@ -64,7 +64,7 @@ data Architecture = Core | V1Model | PSA | PNA | UBPF | XDP | EBPF | TNA | T2NA
 -- quirk + a real STF/PTF grounding corpus justify it.
 data Target = Bmv2 | PsaBmv2 | PsaDpdk | PnaBmv2 | PnaDpdk | PnaTc
             | EbpfKernel | Ubpf | Xdp
-  deriving (Eq, Ord, Show, Data, Typeable)
+  deriving (Eq, Ord, Show, Enum, Bounded, Data, Typeable)
 
 -- | What device behavior to model: a concrete 'Target', or the uninterpreted
 -- over-approximation of any target conforming to an 'Architecture'. Never parsed
@@ -304,6 +304,7 @@ data Expression
   | Dots
   | Literal Value
   | NameUsage NameRef
+  | SpecializedName NameRef [Located TypeArgument]
   | BinaryOperation BinaryOperation (Located Expression) (Located Expression)
   | UnaryOperation UnaryOperation (Located Expression)
   | Cast (Located TypeRef) (Located Expression)

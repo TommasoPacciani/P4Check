@@ -11,7 +11,7 @@ import Data.List (elemIndex)
 import Data.Maybe (fromMaybe, isNothing)
 
 import Grisette
-  ( Identifier, Mergeable, SExpr(Atom, List, NumberAtom), bv, freshString, mrgReturn
+  ( Identifier, Mergeable, SExpr(Atom, List, NumberAtom), freshString, mrgReturn
   , symNot, toSym, withMetadata, (.&&), (.||) )
 import qualified Data.Text as T
 import qualified Grisette.Unified as U
@@ -28,14 +28,15 @@ import Runtime.Env
   , InstalledEntry(..), TableRules(..), ValueSetEntry(..), ValueSetRules(..)
   , cpsTables, ecDirectCounterSlot, interpError, isNoActionName, rtControlPlane
   , rtStepIndex, scCallables, scTables, scTarget, tdShape, trDefault, trEntries
-  , tsActions, tsInstallable )
+  , tsActions, tsInstallable, taIdentity, taParamTypes )
 import Runtime.Context (currentStaticEnv)
 import Runtime.Fresh (freshDefinedValueFromType)
 import Runtime.Monad (get, localEvalContext, mrgModify', throwRealError)
 import Runtime.Ops (someBVWidth, toIdent)
-import Runtime.Target (EntryTieBreak(..), idTieBreak, tmImpl)
-import Runtime.Type (InterpError(AssumptionViolated), ValType, VType(..))
-import Runtime.Value (Value(..))
+import Runtime.Target (EntryTieBreak(..), EntryAnnPriority, idEntryAnnPriority, idTieBreak, tmImpl)
+import Foundation.Type (InterpError(AssumptionViolated), ValType, VType(..))
+import Runtime.Value (Value(..), Bound(..))
+import Runtime.Value.Conversion (intToSomeBV)
 
 -- | The control-plane symbol namespace for a named control-plane object (a table
 -- or a @value_set@), keyed by the object name with @nm@ carried as a metadata
@@ -82,16 +83,17 @@ applyTableWith :: forall x mode. EvalCStep mode
                -> EvalI mode (Value mode)
 applyTableWith ops byName tbl siteId = do
   keyVals <- mapM (\k -> evalExpr (D.tkExpr k) >>= demand) keys
+  annPol  <- idEntryAnnPriority . tmImpl . scTarget <$> currentStaticEnv @mode
   if D.tblConst tbl
     -- 'const entries': a closed, immutable table — exactly the listed entries;
     -- the control plane may not add/remove/modify (§14.2.1.4).
-    then do rows <- concreteRows keyVals
+    then do rows <- concreteRows annPol keyVals
             applyRows rows runDefault
     -- An open table: its immutable (per-entry 'const') initial entries are fixed
     -- rows; its mutable contents are READ from the control-plane state (populated
     -- by 'runCP'), never fabricated. One mode-uniform path.
     else do
-      let constWithPrio = [ rpe | rpe@(_, e) <- zip (resolveEntryPriorities (D.tblLargestPriorityWins tbl) es) es, D.enConst e ]
+      let constWithPrio = [ rpe | rpe@(_, e) <- zip (resolveEntryPriorities (D.tblLargestPriorityWins tbl) annPol es) es, D.enConst e ]
       constRows <- mapM (concreteRow keyVals) constWithPrio
       cpRows    <- controlPlaneRows keyVals
       let allRows = constRows ++ cpRows
@@ -111,9 +113,9 @@ applyTableWith ops byName tbl siteId = do
     -- the §14.2.1.4.1-resolved priority assignment feeds each row's regime rank.
     -- Shared by the @const entries@ path, the concrete-mode path, and (for the
     -- immutable @const@ entries) the 'CPByEntries' model.
-    concreteRows :: [Value mode] -> EvalI mode [Row mode]
-    concreteRows keyVals =
-      mapM (concreteRow keyVals) (zip (resolveEntryPriorities (D.tblLargestPriorityWins tbl) es) es)
+    concreteRows :: EntryAnnPriority -> [Value mode] -> EvalI mode [Row mode]
+    concreteRows annPol keyVals =
+      mapM (concreteRow keyVals) (zip (resolveEntryPriorities (D.tblLargestPriorityWins tbl) annPol es) es)
 
     -- One concrete 'Row' from a listed entry and its resolved priority: the
     -- conjoined per-key match predicate, the regime rank (prefix length in the
@@ -150,7 +152,7 @@ applyTableWith ops byName tbl siteId = do
     -- the supplied resolver (control-plane data holes resolve differently for a
     -- listed/@const@ entry vs a control-plane choice), then copy-in/run/copy-out
     -- via the shared call core, and report the action's @action_run@ enum.
-    runAction :: (C.Expr x -> EvalI mode (Either (Value mode) (LRef mode)))
+    runAction :: (C.Expr x -> EvalI mode (Either (Bound mode) (LRef mode)))
               -> D.ActionRef x -> EvalI mode (Value mode)
     runAction resolve (D.ActionRef aref arArgs) = do
       let aname = C.refName aref
@@ -167,7 +169,7 @@ applyTableWith ops byName tbl siteId = do
     -- settable @default_action@'s directionless data — which is not yet modelled
     -- (deferred with the settable-default work). Fail loud rather than fabricate a
     -- controller decision.
-    constArg :: C.Expr x -> EvalI mode (Either (Value mode) (LRef mode))
+    constArg :: C.Expr x -> EvalI mode (Either (Bound mode) (LRef mode))
     constArg (C.Expr _ (C.ECPData act prm)) =
       interpError ("Eval: control-plane-settable default action data not yet modelled: "
                      ++ C.refName act ++ "." ++ prm)
@@ -191,9 +193,10 @@ applyTableWith ops byName tbl siteId = do
           Just td -> let sh = tdShape td
                      in mrgReturn (tsActions sh, [ i | (i, ok) <- zip [0 :: Int ..] (tsInstallable sh), ok ])
           Nothing -> interpError ("ByActions apply: no table shape for " ++ D.tblName tbl)
-        adata <- forM actSpec $ \(an, ptys) ->
-          (,) an <$> zipWithM
-            (\i pty -> freshVal (siteId ++ "_" ++ an ++ "_" ++ show (i :: Int)) pty) [0 ..] ptys
+        adata <- forM actSpec $ \ta ->
+          (,) (taIdentity ta) <$> zipWithM
+            (\i pty -> freshVal (siteId ++ "_" ++ taIdentity ta ++ "_" ++ show (i :: Int)) pty)
+            [0 ..] (taParamTypes ta)
         -- The abstract choice ranges over exactly the INSTALLABLE actions (those
         -- not @defaultonly). Both the recorded 'awWhich' and the action that runs
         -- are selected from those indices by one free selector whose last index is
@@ -205,11 +208,22 @@ applyTableWith ops byName tbl siteId = do
           []        -> pure []
           (i0 : is) -> do
             hitB <- freshBool (siteId ++ "_hit")
-            sel  <- freshInt (siteId ++ "_which")
+            -- The abstract action choice indexes the COMPACTED installable list, so
+            -- its domain is the contiguous range [0, N-1] (N = #installable). Modeled
+            -- as a finite bitvector rather than an unbounded integer, the choice is
+            -- finite by construction: a finite-state backend lowers it natively, and
+            -- codes above N-1 fold into the unconditional else like any out-of-range
+            -- selector. 'awWhich' still records the resolved table-global action index
+            -- (via the leaf below), so downstream consumers are unchanged.
+            let nInstallable = length (i0 : is)
+                selWidth     = max 1 (length (takeWhile (< nInstallable) (iterate (* 2) 1)))
+            selV <- freshVal (siteId ++ "_which") (TBits (toInteger selWidth))
             let selectInstallable :: forall a. Mergeable a => (Int -> EvalI mode a) -> EvalI mode a
                 selectInstallable leaf = go (zip [0 :: Int ..] (i0 : is))
                   where go ((p, j) : rest@(_ : _)) = do
-                          c <- evalBinOp CA.Eq (VInteger (toSym True) sel) (intVal p) >>= asBool
+                          c <- evalBinOp CA.Eq selV
+                                 (VBits (toSym True) (intToSomeBV @mode (toInteger selWidth) (toSym (toInteger p))))
+                                 >>= asBool
                           U.mrgIf @mode c (leaf j) (go rest)
                         go [(_, j)] = leaf j               -- unconditional else
                         go []       = leaf i0              -- unreachable: list is non-empty
@@ -290,10 +304,10 @@ applyTableWith ops byName tbl siteId = do
     -- A control-plane data hole reads its value from the choice's per-action
     -- positional data (indexed by the directionless-parameter position); a missing
     -- or unchosen action falls back to the type default.
-    storedArg :: ActionChoice mode -> C.Expr x -> EvalI mode (Either (Value mode) (LRef mode))
+    storedArg :: ActionChoice mode -> C.Expr x -> EvalI mode (Either (Bound mode) (LRef mode))
     storedArg ac (C.Expr _ (C.ECPData aref prm)) =
       let act = C.refName aref in
-      Left <$> case (lookup act (acData ac), elemIndex prm (dirless act)) of
+      Left . BVal <$> case (lookup act (acData ac), elemIndex prm (dirless act)) of
                  (Just vals, Just i) | i < length vals -> mrgReturn (vals !! i)
                  (mvals, mi) -> interpError
                    ("Eval.storedArg: control-plane action-data hole " ++ act ++ "." ++ prm
@@ -479,15 +493,6 @@ applyTableWith ops byName tbl siteId = do
     -- via the ephemeral namer — independent of the control-plane lifetime.
     freshBool :: String -> EvalI mode (U.GetBool mode)
     freshBool nm = freshDefinedValueFromType @mode (\n -> toIdent <$> freshString n) nm TBool >>= asBool
-
-    -- The per-apply abstract action choice (its index and per-action data), minted
-    -- fresh every apply via the ephemeral namer: functional behaviour is enforced
-    -- by the engine's consistency constraint over the recorded witnesses, not by
-    -- symbol sharing — so these are ordinary per-apply nondeterministic symbols.
-    freshInt :: String -> EvalI mode (U.GetInteger mode)
-    freshInt nm = freshDefinedValueFromType @mode (\n -> toIdent <$> freshString n) nm TInteger >>= \case
-      VInteger _ i -> mrgReturn i
-      _            -> interpError "Eval: fresh integer mint did not yield an integer"
 
     freshVal :: String -> ValType -> EvalI mode (Value mode)
     freshVal nm ty = freshDefinedValueFromType @mode (\n -> toIdent <$> freshString n) nm ty

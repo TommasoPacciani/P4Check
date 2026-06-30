@@ -24,7 +24,7 @@ import Data.Bits (popCount)
 import Data.List (findIndex)
 import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe)
 
-import Grisette (bv, mrgReturn, symNot, toSym, (.&&), (.||))
+import Grisette (mrgReturn, symNot, toSym, (.&&), (.||))
 import qualified Grisette.Unified as U
 import Text.Megaparsec.Pos (initialPos)
 
@@ -39,14 +39,19 @@ import Eval.ParserFuel (typeWidthBits)
 import Runtime.BinOp (evalBinOp)
 import Runtime.Context (currentStaticEnv)
 import Runtime.Fresh (freshDefinedValueFromType)
+import Foundation.Stateful (statefulSchemaId, StatefulKind(..))
+import Runtime.Value.Conversion (vBitsToSymInteger)
 import Runtime.Monad (get, mrgModify', throwRealError)
 import Runtime.Env
-  ( EvalI, EvalCStep, interpError, scTables, scValueSets, tdShape, TableShape(..)
-  , controlPlaneActionNameMatches, AssocMap
+  ( EvalI, EvalCStep, interpError, scTables, scValueSets, scTarget, tdShape, TableShape(..), TableAction(..)
+  , AssocMap
   , ColPattern(..), ActionChoice(..), InstalledEntry(..), EntryAction(..), TableRules(..)
   , CPTables(..), ValueSetRules(..), ValueSetEntry(..), ControlPlaneState(..)
+  , MeterConfig(..), MeterParams(..)
   , rtControlPlane )
-import Runtime.Type (VType(..), ValType, ExprTy(..), InterpError(AssumptionViolated))
+import Runtime.Target (idEntryAnnPriority, tmImpl, sbMeterAlgo, idStateful)
+import qualified Runtime.Target as T
+import Foundation.Type (VType(..), ValType, ExprTy(..), InterpError(AssumptionViolated))
 import Runtime.Value (Value(..))
 
 -- | Run a control-plane program: it reuses the Core statement evaluator wholesale
@@ -68,9 +73,27 @@ instance EvalArchExt CPExt where
     CPRemove t k mp   -> do s <- shapeOf t; onEntries t (removeBy s k mp);     mrgReturn VVoid
     CPModify t k mp a -> do s <- shapeOf t; eact <- entryAction s t a; onEntries t (modifyBy s k mp eact); mrgReturn VVoid
     CPSetDefault t a  -> do s <- shapeOf t; ac <- concreteChoice s t a; onDefault t ac; mrgReturn VVoid
+    CPSetMeter m es   -> do setMeterConfig m es;                              mrgReturn VVoid
     CPAddValueSet{}    -> interpError "control plane: value_set programming not yet modelled"
     CPRemoveValueSet{} -> interpError "control plane: value_set programming not yet modelled"
     where
+      -- CPSetMeter: install a meter instance's rate/burst parameters. The marker
+      -- algorithm is an architecture fact ('sbMeterAlgo') that fixes how many
+      -- numbers the controller supplies and how they are interpreted.
+      setMeterConfig :: P4.Name -> [C.Expr CPExt] -> EvalI mode ()
+      setMeterConfig m es = do
+        vals <- mapM (\e -> evalExpr e >>= vBitsToSymInteger @mode) es
+        algo <- sbMeterAlgo . idStateful . tmImpl . scTarget <$> currentStaticEnv @mode
+        params <- case (algo, vals) of
+          (T.TrTCM, [cir, cbs, pir, pbs]) -> mrgReturn (TrTCMParams cir cbs pir pbs)
+          (T.SrTCM, [cir, cbs, ebs])      -> mrgReturn (SrTCMParams cir cbs ebs)
+          (T.TrTCM, _) -> interpError ("control plane: trTCM meter '" ++ m ++ "' expects [cir, cbs, pir, pbs]")
+          (T.SrTCM, _) -> interpError ("control plane: srTCM meter '" ++ m ++ "' expects [cir, cbs, ebs]")
+        let sid = statefulSchemaId StatefulMeter m
+        mrgModify' @mode $ \rt ->
+          rt { rtControlPlane = (rtControlPlane rt)
+                 { cpsMeters = upsert sid (MeterConfig params) (cpsMeters (rtControlPlane rt)) } }
+
       -- CPSetDefault: set a table's default action (entries model only).
       onDefault :: P4.Name -> ActionChoice mode -> EvalI mode ()
       onDefault t ac = get >>= \rt -> case cpsTables (rtControlPlane rt) of
@@ -149,8 +172,10 @@ instance EvalArchExt CPExt where
 
       -- The mint half of the symbolic column match: fresh pattern value(s) typed
       -- by the schema column type, packaged as a 'ColPattern' (plus the lpm prefix
-      -- length, the column's rank contribution). @optional@ encodes as a ternary
-      -- with an all-ones-or-all-zeros mask driven by a fresh present bit.
+      -- length, the column's rank contribution). @optional@ is exact-or-wildcard
+      -- (psa.p4: "either an exact match, or a wildcard matching any value for the
+      -- entire field"), so it mints the union of those two reachable states under
+      -- a fresh present bit — never a mask (a boolean optional key cannot take one).
       freshCol :: P4.Name -> String -> Int -> (C.KeyMatchKind, ValType)
                -> EvalI mode (ColPattern mode, Maybe (U.GetInteger mode))
       freshCol t tag j (kmk, ty) = case kmk of
@@ -158,7 +183,11 @@ instance EvalArchExt CPExt where
         C.ValueMatch C.MKExact    -> do v <- fv "v";                  mrgReturn (CExact v, Nothing)
         C.ValueMatch C.MKTernary  -> do v <- fv "v"; m <- fv "m";     mrgReturn (CMask v m, Nothing)
         C.ValueMatch C.MKRange    -> do lo <- fv "lo"; hi <- fv "hi"; mrgReturn (CRange lo hi, Nothing)
-        C.ValueMatch C.MKOptional -> do v <- fv "v"; m <- optMask;    mrgReturn (CMask v m, Nothing)
+        C.ValueMatch C.MKOptional -> do
+          v       <- fv "v"
+          present <- freshBit t (col "present")
+          cp      <- U.mrgIf @mode present (mrgReturn (CExact v)) (mrgReturn CWild)
+          mrgReturn (cp, Nothing)
         C.ValueMatch C.MKLpm      -> do
           v   <- fv "v"
           plV <- fresh t TInteger (col "plen") >>= (`clampInt` w)
@@ -169,11 +198,6 @@ instance EvalArchExt CPExt where
           fv r  = fresh t ty (col r)
           col r = tag ++ "_c" ++ show j ++ "_" ++ r
           w     = fromMaybe 0 (typeWidthBits ty)
-          optMask = do
-            present <- freshBit t (col "present")
-            U.mrgIf @mode present
-              (mrgReturn (VBits (toSym True) (bv w ((2 :: Integer) ^ w - 1))))
-              (mrgReturn (VBits (toSym True) (bv w (0 :: Integer))))
 
       -- CPRemove / CPModify identify an installed entry by key *identity* (key
       -- patterns plus, in the priority regime, the entry's rank == the requested
@@ -277,7 +301,7 @@ onEntries t f = get >>= \rt -> case cpsTables (rtControlPlane rt) of
 -- 'CPAdd' dispatch and 'seedProgramEntries'.
 cpInstallEntry :: forall x mode. (EvalArchExt x, EvalCStep mode)
                => TableShape -> P4.Name -> C.Entry x -> EvalI mode ()
-cpInstallEntry s t e@(C.Entry _ action _ _) = do
+cpInstallEntry s t e@(C.Entry _ action _ _ _) = do
   eact <- entryAction s t action
   onEntries t (\es -> (: es) <$> mintAdd s eact e)
 
@@ -286,7 +310,7 @@ cpInstallEntry s t e@(C.Entry _ action _ _) = do
 -- member already appended to the shared profile pool).
 mintAdd :: forall x mode. (EvalArchExt x, EvalCStep mode)
         => TableShape -> EntryAction mode -> C.Entry x -> EvalI mode (InstalledEntry mode)
-mintAdd s eact (C.Entry keyset _action mPrio _) = do
+mintAdd s eact (C.Entry keyset _action mPrio _ _) = do
   cols <- mapM evalKeyset keyset
   let rank = case tableRegime s of
         PrefixLength    -> sum [ maybe 0 (toInteger . popCount) (constInt mE) | C.KMask _ mE <- keyset ]
@@ -322,9 +346,9 @@ concreteChoice :: forall x mode. (EvalArchExt x, EvalCStep mode)
                => TableShape -> P4.Name -> C.ActionRef x -> EvalI mode (ActionChoice mode)
 concreteChoice s t (C.ActionRef an args) = do
   vals  <- mapM evalExpr args
-  let names = map fst (tsActions s)
-  case findIndex (controlPlaneActionNameMatches (C.refName an)) names of
-    Just i  -> mrgReturn ActionChoice { acWhich = litI (toInteger i), acData = [(names !! i, vals)] }
+  case findIndex ((== C.refName an) . taIdentity) (tsActions s) of
+    Just i  -> mrgReturn ActionChoice { acWhich = litI (toInteger i)
+                                      , acData = [(taIdentity (tsActions s !! i), vals)] }
     Nothing -> interpError ("control plane: action " ++ C.refName an ++ " not in table " ++ t)
 
 -- | A keyset pattern as a stored 'ColPattern' (operands evaluated to values).
@@ -373,10 +397,10 @@ havocChoice t s tag = do
             traverse (\i -> evalBinOp P4.Eq (VInteger (toSym True) which) (VInteger (toSym True) (litI (toInteger i))) >>= asBool)
                      installable
   U.mrgIf @mode validWhich (mrgReturn ()) (throwRealError (Right AssumptionViolated))
-  dat    <- forM (tsActions s) $ \(an, ptys) ->
-    (,) an <$> zipWithM
-      (\i pty -> freshDefinedValueFromType @mode (controlPlaneSymNamespace t) (tag ++ "_" ++ an ++ "_" ++ show i) pty)
-      [0 :: Int ..] ptys
+  dat    <- forM (tsActions s) $ \ta ->
+    (,) (taIdentity ta) <$> zipWithM
+      (\i pty -> freshDefinedValueFromType @mode (controlPlaneSymNamespace t) (tag ++ "_" ++ taIdentity ta ++ "_" ++ show i) pty)
+      [0 :: Int ..] (taParamTypes ta)
   mrgReturn ActionChoice { acWhich = which, acData = dat }
   where
     asBool :: Value mode -> EvalI mode (U.GetBool mode)
@@ -407,13 +431,14 @@ seedProgramEntries (C.Program _ _ decls) = get >>= \rt -> case cpsTables (rtCont
   ByActions _ -> mrgReturn ()
   ByEntries{} -> do
     sc <- currentStaticEnv @mode
+    let annPol = idEntryAnnPriority (tmImpl (scTarget sc))
     sequence_
       [ cpInstallEntry s (C.tblName t) e { C.enPriority = Just (priLit prio) }
       | C.DTable t <- decls
       , not (C.tblConst t)
       , Just td <- [lookup (C.tblName t) (scTables sc)]
       , let s = tdShape td
-      , (prio, e) <- zip (resolveEntryPriorities (C.tblLargestPriorityWins t) (C.tblEntries t))
+      , (prio, e) <- zip (resolveEntryPriorities (C.tblLargestPriorityWins t) annPol (C.tblEntries t))
                          (C.tblEntries t)
       , not (C.enConst e) ]
   where

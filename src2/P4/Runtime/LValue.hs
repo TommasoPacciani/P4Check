@@ -26,7 +26,7 @@ module Runtime.LValue
 import Grisette hiding ((.==), (./=), width)
 import Grisette.Unified
 
-import Runtime.Type
+import Foundation.Type
 import Runtime.Value
 import Runtime.Monad
 import Runtime.Env

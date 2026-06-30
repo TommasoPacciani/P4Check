@@ -80,6 +80,10 @@ module Core
   , Table(..)
   , TableImpl(..)
   , TableKey(..)
+  , CPName(..)
+  , resolveCPName
+  , keyPath
+  , keyControlName
   , MatchKind(..)
   , KeyMatchKind(..)
   , ActionRef(..)
@@ -90,9 +94,14 @@ module Core
   ) where
 
 import Surface.Ast (Location, Name, BinaryOperation, UnaryOperation, Architecture, Target, Direction)
-import Runtime.Type (ValType, ExprTy(..), TArg)
-import Runtime.Stateful.Types (StatefulSchemaId, StatefulKind, statefulSchemaId)
+import Foundation.Type (ValType, ExprTy(..), TArg, CPName(..), resolveCPName, ObjectAnnotations(..), PacketRole)
+import Foundation.Stateful (StatefulSchemaId, StatefulKind, statefulSchemaId)
+import Foundation.Ref
+  ( RefScope(..), Ref(refScope, refName), mkSharedRef, mkGenerativeRef
+  , FQN(..), renderFQN, CParam(..), StageNode(..), MatchKind(..), KeyMatchKind(..)
+  )
 import Data.Data (Data)
+import Control.Applicative ((<|>))
 import Data.Generics (everywhere, mkT, extT)
 import Data.Void (Void)
 import Data.List (intercalate)
@@ -101,35 +110,11 @@ import Data.List (intercalate)
 -- Resolved references (generative vs. shared tier)
 --------------------------------------------------------------------------------
 
--- | The tier of a resolved cross-declaration reference. 'Shared' names a
--- program-global declaration (top-level function / action / instance) that every
--- instantiation shares; 'Generative' names a block-local declaration (local
--- action / table / value_set / instance) that monomorphization freshens into a
--- per-instance FQN. The single discriminator the whole reference model turns on.
-data RefScope = Shared | Generative
-  deriving (Eq, Ord, Show, Data)
-
--- | A resolved reference to a named callable / instance / object / table /
--- value_set. The raw constructor is NOT exported: refs are built only through
--- 'mkSharedRef' / 'mkGenerativeRef' (the scoped resolver in 'Elaborate' is the
--- sole elaboration-time origin), so the 'RefScope' can never be set by accident.
-data Ref = Ref { refScope :: !RefScope, refName :: !Name }
-  deriving (Eq, Ord, Show, Data)
-
 -- | A resolved reference to a stateful extern (register / counter / meter). It
 -- carries the 'StatefulKind' so the storage seam ('schemaIdOf') forms the schema
 -- id with no post-hoc name lookup. Raw ctor unexported (see 'Ref').
 data StatefulRef = StatefulRef { srScope :: !RefScope, srKind :: !StatefulKind, srName :: !Name }
   deriving (Eq, Ord, Show, Data)
-
--- | Build a 'Shared' reference (the name resolved to a top-level declaration).
-mkSharedRef :: Name -> Ref
-mkSharedRef = Ref Shared
-
--- | Build a 'Generative' reference (the name resolved to a block-local
--- declaration; monomorphization will freshen it).
-mkGenerativeRef :: Name -> Ref
-mkGenerativeRef = Ref Generative
 
 -- | Build a stateful reference at a given tier.
 mkStatefulRef :: RefScope -> StatefulKind -> Name -> StatefulRef
@@ -250,6 +235,7 @@ data ExprF x
   | EIndex      !(Expr x) !(Expr x)         -- ^ header-stack index hs[i]
 
   -- Packet methods (core.p4 packet_in / packet_out) -----------------------------
+  | EPacket         !PacketRole             -- ^ a reference to `pkt` / the packet_out (role literal; the only way to denote a packet)
   | EEmit           !(Expr x)               -- ^ packet.emit(hdr)
   | EExtract        !(Expr x) !(Maybe (Expr x))  -- ^ packet.extract(hdr[, varbitSize])
   | EExtractDiscard !ValType !(Maybe (Expr x)) -- ^ packet.extract<T>(_[, varbitSize]) : void; skip type T carried explicitly
@@ -316,7 +302,9 @@ data Stateful r
   = SRegisterRead    !StatefulRef !r        -- ^ read(index) -> value
   | SRegisterWrite   !StatefulRef !r !r     -- ^ write(index, value)
   | SCounterCount    !StatefulRef !(Maybe r) -- ^ count(index) / direct count()
-  | SMeterExecute    !StatefulRef !r        -- ^ execute(index) -> color
+  | SMeterExecute    !StatefulRef !(Maybe r) !(Maybe r)
+      -- ^ execute(index?, color?) -> color: optional index (Nothing ⇒ direct,
+      --   the matched entry's slot), optional pre-colour (Just ⇒ colour-aware).
   | SDirectMeterRead !StatefulRef           -- ^ direct_meter.read() -> color
   deriving (Eq, Show, Data)
 
@@ -362,50 +350,11 @@ data SwitchCase x = SwitchCase !(SwitchLabel x) !(Maybe (Block x))
 -- Declarations & parser IR (was Core.Decl)
 --------------------------------------------------------------------------------
 
--- | A §18.3 fully-qualified control-plane name: the path of enclosing instance
--- local names, root-first. Packages contribute no component (they are
--- transparent); the root is a pipeline control/parser's type name. Rendered to a
--- dotted 'String' only at the string-keyed runtime boundary (see 'renderFQN').
--- Scheme verified against p4c — see @.plans/section-18-evaluation-plan.md@ §9.8.
-newtype FQN = FQN [Name]
-  deriving (Eq, Ord, Show, Data)
-
--- | Render an 'FQN' to its dotted control-plane string (e.g. @"ingress.inner1.t"@).
-renderFQN :: FQN -> String
-renderFQN (FQN parts) = intercalate "." parts
-
--- | The @main@ package instantiation resolved to an instantiation tree by the
--- §18.2 instance-graph pass. A 'StageBlock' is an invokable control/parser leaf
--- named by its 'FQN' and carrying its apply-parameter signature (so the driver
--- can build the bus and wire arguments); a 'StagePackage' is a transparent
--- package node bundling its resolved children (e.g. a PSA @IngressPipeline@) —
--- packages contribute no FQN component, so it carries none; a 'StageExtern' is a
--- non-invokable extern-instance leaf (e.g. a PSA @PacketReplicationEngine@) that
--- carries no apply but is retained so the pipeline's positional structure is
--- preserved. v1model produces a flat list of 'StageBlock's; nested arches (PSA)
--- produce 'StagePackage' nesting interleaved with 'StageExtern' leaves.
-data StageNode
-  = StageBlock   !Location !FQN ![CParam]
-  | StagePackage !Location ![StageNode]
-  | StageExtern  !Location !FQN
-  deriving (Eq, Show, Data)
-
 -- | A whole typed program: the (optional) target architecture, the (optional)
 -- concrete target device, plus the runtime-relevant top-level declarations, in
 -- source order.
 data Program x = Program !(Maybe Architecture) !(Maybe Target) ![Decl x]
   deriving (Eq, Show, Data)
-
--- | A resolved callable/instance parameter: name, ground type, and direction
--- ('Nothing' = directionless, e.g. a constructor parameter). Default values are
--- resolved at call sites (see 'Elaborate.resolveArgs'), so they
--- do not appear here.
-data CParam = CParam
-  { cpName     :: !Name
-  , cpType     :: !ExprTy              -- ^ value or block (e.g. a @packet_in@ param); never void
-  , cpDir      :: !(Maybe Direction)
-  , cpOptional :: !Bool                -- ^ @optional (the parameter may be omitted)
-  } deriving (Eq, Show, Data)
 
 -- | A top-level (or control/parser-local) runtime declaration.
 data Decl x
@@ -417,7 +366,7 @@ data Decl x
   | DInstance !(Instance x)            -- ^ object instantiation (incl. the pipeline @main@)
   | DConst    !Location !Name !ValType !(Expr x)          -- ^ compile-time constant binding
   | DVar      !Location !Name !ValType !(Maybe (Expr x))  -- ^ control/parser-local variable
-  | DValueSet !Location !Name ![(KeyMatchKind, ValType)] !Integer  -- ^ value_set: per-column match schema, control-plane capacity (§13.6)
+  | DValueSet !Location !Name !CPName ![(KeyMatchKind, ValType)] !Integer  -- ^ value_set: per-column match schema, control-plane capacity (§13.6)
   | DPackage  !Package                                 -- ^ package type declaration (structural; no runtime body)
   deriving (Eq, Show, Data)
 
@@ -449,6 +398,7 @@ data ParserDef x = ParserDef
 -- | An action: parameters (with directions, for copy-in/out) and its body.
 data Action x = Action
   { actName   :: !Name
+  , actCPName :: !CPName
   , actParams :: ![CParam]
   , actBody   :: !(Block x)
   , actLoc    :: !Location
@@ -470,6 +420,7 @@ data Function x = Function
 -- and any abstract-method implementations from an object initializer.
 data Instance x = Instance
   { instName     :: !Name
+  , instCPName   :: !CPName
   , instTypeHead :: !Name
   , instTypeArgs :: ![TArg Void]
   , instArgs     :: ![Expr x]
@@ -494,6 +445,7 @@ data Package = Package
 -- | A match-action table.
 data Table x = Table
   { tblName           :: !Name
+  , tblCPName         :: !CPName
   , tblKeys           :: ![TableKey x]
   , tblActions        :: ![ActionRef x]
   , tblActionDefaultOnly :: ![Bool]               -- ^ per-action (aligned to 'tblActions'): @\@defaultonly@ — the action may ONLY be the table's default, so a controller cannot install an entry that selects it. The control-plane action-choice index is constrained to the complement (the installable actions).
@@ -521,34 +473,30 @@ data TableImpl x
   | ImplActionSelector !Ref
   deriving (Eq, Show, Data)
 
--- | One key column: the keyed expression, its match kind, and its optional
--- control-plane name from @name("...").
+-- | One key column: the keyed expression, its match kind, and its resolved
+-- control-plane name. 'Nothing' when the key expression is not a field path and
+-- has no @\@name@, so it exposes no control-plane name.
 data TableKey x = TableKey
   { tkExpr      :: !(Expr x)
   , tkMatchKind :: !KeyMatchKind
-  , tkControlPlaneName :: !(Maybe Name)
+  , tkCPName    :: !(Maybe CPName)
   } deriving (Eq, Show, Data)
 
--- | The closed, central catalogue of P4 *value* match kinds (core.p4 +
--- arch-declared additions). Their matching semantics are universal; an
--- architecture only enables a subset (see 'Elaborate.ArchElab'.@archMatchKinds@).
-data MatchKind
-  = MKExact      -- ^ @exact@   — equality
-  | MKLpm        -- ^ @lpm@     — longest-prefix; prefix length is the priority
-  | MKTernary    -- ^ @ternary@ — masked equality
-  | MKRange      -- ^ @range@   — inclusive @a..b@
-  | MKOptional   -- ^ @optional@ — present-or-wildcard (matched as ternary)
-  deriving (Eq, Show, Data)
+-- | The dotted field-path of a key expression (e.g. @hdr.ipv4.dstAddr@), the
+-- name a control-plane entry references the column by. 'Nothing' for non-field
+-- expressions (stack subscripts, slices), which have no synthesizable name.
+keyPath :: Expr x -> Maybe Name
+keyPath e = case eNode e of
+  EName (BVar n)   -> Just n
+  EName (BConst n) -> Just n
+  EField b f       -> (\p -> p ++ "." ++ f) <$> keyPath b
+  _                -> Nothing
 
--- | A key column's match kind as carried by the IR. @selector@ is **not** a
--- value match (its fields feed an action-selector hash, not entry matching), so
--- it is represented separately as 'SelectorKey' — a non-matching column — rather
--- than as a 'MatchKind'. The real selector semantics are deferred with the
--- action-selector work.
-data KeyMatchKind
-  = ValueMatch !MatchKind
-  | SelectorKey
-  deriving (Eq, Show, Data)
+-- | A key's resolved control-plane name: an explicit @\@name@\/@\@globalname@,
+-- else the synthesized field path. 'Nothing' only when neither exists.
+keyControlName :: ObjectAnnotations -> Expr x -> Maybe CPName
+keyControlName oa e =
+  resolveCPName oa <$> (oaControlPlaneName oa <|> oaGlobalName oa <|> keyPath e)
 
 -- | A reference to an action with its (compile-time-bound) arguments — used in a
 -- table's action list, its @default_action@, and its entries.
@@ -561,10 +509,16 @@ data ActionRef x = ActionRef
 -- don't-care / default), the action to run, an optional priority, and whether it
 -- is @const@.
 data Entry x = Entry
-  { enKeySet   :: ![KeysetPattern x]
-  , enAction   :: !(ActionRef x)
-  , enPriority :: !(Maybe (Expr x))
-  , enConst    :: !Bool
+  { enKeySet     :: ![KeysetPattern x]
+  , enAction     :: !(ActionRef x)
+  , enPriority   :: !(Maybe (Expr x))
+    -- ^ the spec @priority = N :@ keyset syntax (§14.2.1.4.1); consumed by the
+    -- P4Runtime view. Illegal on a @const entries@ table (p4c rejects it).
+  , enAnnPriority :: !(Maybe (Expr x))
+    -- ^ the BMv2 @\@priority(N)@ entry annotation — NOT P4-16/P4Runtime, consumed
+    -- only by the bmv2-JSON backend family. Kept distinct from 'enPriority' so the
+    -- target decides whether it is honored ('Runtime.Target.idEntryAnnPriority').
+  , enConst      :: !Bool
   } deriving (Eq, Show, Data)
 
 -- | A parser state: its straight-line statement block and its terminating

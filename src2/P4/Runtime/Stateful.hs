@@ -13,7 +13,7 @@
 
 -- | Carrier operations for the unified-array register/counter/meter store: how
 -- a 'Runtime.Stateful.Lane.StatefulObject' is built from a
--- 'Runtime.Stateful.Types.StatefulSchema' and how a single cell is read and
+-- 'Foundation.Stateful.StatefulSchema' and how a single cell is read and
 -- written via the unified array @selectArray@/@storeArray@ primitives.
 --
 -- This is the pure carrier layer (no 'Runtime.Monad.EvalI'): the @EvalI@-wrapped
@@ -80,14 +80,14 @@ import Runtime.Env
   , updatePersistentStatefulObject
   )
 import Runtime.Monad (EvalModeStateful, askEvalContext, get, put)
-import Runtime.Type (VType(..), ValType)
+import Foundation.Type (VType(..), ValType)
 import Runtime.Target (RegisterInitPolicy(..))
 import Runtime.Stateful.Lane
   ( LaneArray
   , StatefulLane(..)
   , StatefulObject(..)
   )
-import Runtime.Stateful.Types
+import Foundation.Stateful
 import Runtime.Stateful.Instance (ExternInstance(..), eiStaticSize)
 import Runtime.Value (Value(..), Header(..), hdrFields, hdrValid)
 

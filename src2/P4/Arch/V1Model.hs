@@ -14,7 +14,7 @@ module Arch.V1Model (V1Ext(..), CloneKind(..), V1Expr) where
 import qualified Core as C
 import Core (Expr)
 import Core (MatchKind(..), renderFQN)
-import Runtime.Type (VType(..), ExprTy(..))
+import Foundation.Type (VType(..), ExprTy(..), P4Error(AssertFailed), InterpError(AssumptionViolated))
 import qualified Surface.Ast as P4
 import Elaborate (ArchElab(..), ResolvedExtern(..), TypeError(..), Elab, gateChecksumData)
 import Elaborate.Stateful
@@ -23,7 +23,7 @@ import Elaborate.Stateful
 import Control.Monad.Except (throwError)
 import Eval (EvalArchExt(..), evalExpr, assignLValue, readVarCell)
 import Arch.Model (ArchDriver(..), StageNode(..), runStage, setBusField, busFieldBV, seedDeparseBuffer, getEmitted, bvOfWidth, seedMetaFields, staticallyDead, snapshotByIndex, restorePreserved, recordParserError)
-import Runtime.Stateful.Types (CounterRepr(..), MeterMode(..))
+import Foundation.Stateful (CounterRepr(..), MeterMode(..))
 import Runtime.Fresh (valueToCompileTimeInteger)
 import Runtime.Context (currentControlPlaneInput, currentStaticEnv)
 import Runtime.Value.Conversion
@@ -40,13 +40,13 @@ import Grisette (bv, con, toSym, mrgReturn, mrgSingle, SymWordN, SomeBV(..), Sym
 import GHC.TypeNats (KnownNat, natVal, type (<=))
 import qualified Grisette.Unified as U
 import Runtime.Value (Value(..), Packet(..), EmittedPacket(..), OutCopy(..), PacketPath(..))
-import Runtime.Monad (mrgModify', emitLog, get, put, localEvalContext, askEvalContext)
+import Runtime.Monad (mrgModify', emitLog, get, put, localEvalContext, askEvalContext, throwRealError)
 import Runtime.Env
   ( EvalCStep, interpError, EvalI, rtArchState, EvalContext, RuntimeState, rtPacket
   , cpiReplication, replMcastGroups, replMirrorSessions, Replica(..), MirrorSession(..), ecSymbolNamespace
-  , ecRunConfig, rcRecircBound, rtPersistentState, scTarget )
+  , ecRunConfig, rcRecircBound, rtPersistentState, scTarget, ecTime )
 import Runtime.Target (asMetaSchema, tmArch, MetaBus(..), MetaField(..), FieldFill(..))
-import qualified Arch.ArchState as AS
+import qualified Runtime.ArchState as AS
 
 type V1Expr = Expr V1Ext
 
@@ -79,6 +79,7 @@ data V1Ext
   | V1Digest !(Expr V1Ext)                           -- ^ digest(receiver, data): data
   | V1Random !(Expr V1Ext) !(Expr V1Ext) !(Expr V1Ext)  -- ^ random(out result, lo, hi)
   | V1LogMsg !String ![Expr V1Ext]                   -- ^ log_msg("fmt"{, data})
+  | V1Assert !(Expr V1Ext)                           -- ^ assert(check): P4-level AssertFailed if check is false
   deriving (Eq, Show, Data)
 
 
@@ -113,6 +114,7 @@ instance ArchElab V1Ext where
     ("log_msg", fmtE : rest) | Just s <- litString fmtE -> Just (pure (V1LogMsg s rest))
     ("log_msg", _) ->
       Just (throwError (NotYetImplemented "log_msg format must be a string literal" (reLoc re)))
+    ("assert", [c]) -> Just (pure (V1Assert c))
     _ -> Nothing
   archNativeSelectRange _ = False
 
@@ -232,6 +234,11 @@ instance EvalArchExt V1Ext where
       emitLog @mode @(EvalContext mode) @(RuntimeState mode) (Just loc) msgData payload
       mrgReturn VVoid
 
+    -- assert(check): no-op when true; a P4-level AssertFailed when false.
+    V1Assert condE -> do
+      c <- toBoolCondition @mode =<< evalExpr condE
+      U.mrgIf @mode c (mrgReturn VVoid) (throwRealError (Left AssertFailed))
+
     V1Hash out algoE baseE datE maxE -> do
       base <- evalExpr baseE
       mx   <- evalExpr maxE
@@ -264,7 +271,7 @@ instance EvalArchExt V1Ext where
             actual <- case ckVal of
                         VBits _ b -> mrgReturn b
                         _         -> interpError "verify_checksum: checksum operand is not a bit<W> value"
-            U.mrgIf @mode (symNot (someBVEqInt @mode bits (someBVToInteger @mode actual)))
+            U.mrgIf @mode (symNot (bits U..== actual))
               (setBusField "standard_metadata_t" "checksum_error"
                  (VBits (toSym True) (bv 1 (1 :: Integer))))
               (mrgReturn ()))
@@ -575,6 +582,11 @@ instance ArchDriver V1Ext where
       seedEgressMeta = do
         fs <- stdSchema
         seedMetaFields "standard_metadata_t" (filter ((== FreshSymbolic) . mfFill) fs)
+        -- egress_global_timestamp is at or after ingress_global_timestamp (= the
+        -- packet clock ecTime); the queueing delay between them is non-negative.
+        egTs <- someBVToInteger @mode <$> stdFieldBV "egress_global_timestamp"
+        now  <- ecTime <$> askEvalContext @mode
+        U.mrgIf @mode (egTs U..>= now) (mrgReturn ()) (throwRealError (Right AssumptionViolated))
 
       portSomeBV :: Integer -> U.GetSomeWordN mode
       portSomeBV p = bvOfWidth 9 p

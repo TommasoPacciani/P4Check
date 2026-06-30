@@ -6,7 +6,7 @@
 -- extern FUNCTIONS that "modify hidden state for this packet" (PNA spec §6.7):
 -- @send_to_port@ sets the destination, @drop_packet@ marks the packet dropped,
 -- last-call-wins. That hidden state has no program-visible home, so it lives in
--- 'Arch.ArchState.asPnaFwd' and the driver reads it after @MainControl@. The
+-- 'Runtime.ArchState.asPnaFwd' and the driver reads it after @MainControl@. The
 -- default is forward-to-port-0 (bmv2 @pna_nic@), not drop.
 --
 -- The bmv2 and tc targets share ONE dialect (3-block pipeline, @PNA_Source_t@,
@@ -31,14 +31,14 @@ import qualified Grisette.Unified as U
 import Grisette (toSym, mrgReturn, symNot, freshString, (.||), (.&&))
 
 import Core (Expr, renderFQN, exprType)
-import Runtime.Type (VType(..), ExprTy(..))
+import Foundation.Type (VType(..), ExprTy(..))
 import Runtime.Value (Value(..), OutCopy(..), PacketPath(..), Packet(..), EmittedPacket(..))
 import Runtime.Value.Conversion (someBVEqInt)
 import Runtime.Ops (toIdent)
 import Runtime.Packet (emittedPacketCursor)
 import Runtime.Fresh (freshDefinedValueFromType)
 import Runtime.Context (currentStaticEnv, currentControlPlaneInput)
-import Runtime.Stateful.Types (CounterRepr(..), MeterMode(..))
+import Foundation.Stateful (CounterRepr(..), MeterMode(..))
 import Runtime.Monad (mrgModify', get, put, askEvalContext)
 import Runtime.Env
   ( EvalCStep, EvalI, interpError, rtArchState, rtPacket, scTarget, ExternType, cpiNetPorts
@@ -54,7 +54,7 @@ import Elaborate.Stateful
 import Control.Monad.Except (throwError)
 import Eval (EvalArchExt(..), evalExpr)
 import Runtime.Target (asMetaSchema, tmArch, MetaBus(..))
-import qualified Arch.ArchState as AS
+import qualified Runtime.ArchState as AS
 import Elaborate.Base (TypeScope)
 import Runtime.Stateful.Instance (ExternInstance)
 import Data.Map (Map)

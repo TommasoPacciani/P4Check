@@ -36,17 +36,17 @@ import qualified Surface.Ast as P4
 import Core (CParam(..), StageNode(..), renderFQN)
 
 import Eval (EvalArchExt, readVarCell)
-import Runtime.Env (EvalI, EvalCStep, interpError, scCallables, scTypes, updateVar, rtOutputPacket, rtPacket, rtParserError, ecInputMeta, ecInputPort, ecRunConfig, rcMissingPolicy, MissingInputPolicy(..))
+import Runtime.Env (EvalI, EvalCStep, interpError, scCallables, scTypes, updateVar, rtOutputPacket, rtPacket, rtParserError, ecInputMeta, ecInputPort, ecTime, ecRunConfig, rcMissingPolicy, MissingInputPolicy(..))
 import Runtime.Context (currentStaticEnv)
 import Runtime.Fresh (evalConstExprSimple, freshDefinedValueFromType)
 import Runtime.Cast (castValue)
 import Runtime.Target (MetaField(..), FieldFill(..), DerivedQuantity(..), ConstFill(..))
-import Arch.ArchState (PreservedMeta(..), PreservedPath, emptyPreservedMeta)
+import Runtime.ArchState (PreservedMeta(..), PreservedPath, emptyPreservedMeta)
 import Runtime.Cell (valueToCell)
 import Runtime.Ops (mkConWordN, mkSymWordN, toIdent)
 import Runtime.Monad (mrgModify', get, EvalMode, askEvalContext)
-import Runtime.Value (OutCopy, Value(..), Header(..), EmittedPacket(..), Packet(..), PacketTail(..))
-import Runtime.Type (VType(..), ExprTy(..), ValType, parserErrorMember)
+import Runtime.Value (OutCopy, Value(..), Header(..), EmittedPacket(..), Packet(..), PacketTail(..), Bound(..), Handle(..))
+import Foundation.Type (VType(..), ExprTy(..), ValType, parserErrorMember, BType(..))
 import Data.Functor.Identity (Identity(..))
 import Grisette (con, mrgReturn, mrgSingle, toCon, toSym, WordN, SymWordN, SomeBV(..), divOrZero, freshString)
 import qualified Grisette as G
@@ -135,10 +135,12 @@ runStage (StageBlock _ fqn params) = do
     busTypeName (TVal (TStruct tn _)) = [tn]
     busTypeName (TVal (THeader tn _)) = [tn]
     busTypeName _              = []
-    argForParam :: CParam -> EvalI mode (Value mode)
-    argForParam (CParam _ ty _ _) = case busTypeName ty of
-      (tn : _) -> readVarCell tn
-      []       -> mrgReturn VVoid
+    argForParam :: CParam -> EvalI mode (Bound mode)
+    argForParam (CParam _ ty _ _) = case ty of
+      TBlock (BPacket role) -> mrgReturn (BHandle (HPacket role))
+      _ -> case busTypeName ty of
+             (tn : _) -> BVal <$> readVarCell tn
+             []       -> interpError ("runStage: stage param is neither a bus nor a packet: " ++ show ty)
     writeBus :: String -> Value mode -> EvalI mode ()
     writeBus tn v = do
       cell <- either interpError mrgReturn (valueToCell v)
@@ -260,6 +262,9 @@ seedMetaFields bus = mapM_ seed1
           Nothing -> case rcMissingPolicy (ecRunConfig ctx) of
             Permissive -> seedFresh ty fn
             Strict     -> setBusField bus fn (VMissingInput ty (qname fn))
+      FromClock      -> do
+        ctx <- askEvalContext @mode
+        castValue (VInteger (toSym True) (ecTime ctx)) ty >>= setBusField bus fn
 
 -- | A field derived from the packet/state (the 'Derived' fill). @packet_length@
 -- is the input packet's wire length; in 'C it is the concrete count, in 'S the

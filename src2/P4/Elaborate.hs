@@ -73,14 +73,14 @@ import Data.Maybe (isJust)
 import Data.Void (Void, vacuous, absurd)
 import Data.Functor.Identity (Identity(..))
 import qualified Surface.Ast as P4
-import Runtime.Type
-  ( VType(..), BType(..), TArg(..), ValType, OpenVType, OpenBType
+import Foundation.Type
+  ( VType(..), BType(..), PacketRole(..), TArg(..), ValType, OpenVType, OpenBType
   , ExprTy(..), ResolvedTy(..), TyVar(..), substVar, unify, UnifyErr(..), tyVars
   , P4ErrorName(..) )
 import Runtime.Value (Value(..), Bound(..))
 import Grisette.Unified (EvalModeTag(..))
 import Runtime.Env (ExternMethod(..), ExternParam(..), ExternType(..))
-import Runtime.Stateful.Types (StatefulKind(..))
+import Foundation.Stateful (StatefulKind(..))
 import Runtime.Stateful.Instance (ExternInstance)
 import Runtime.Object (ObjectId)
 import qualified Core as C
@@ -746,7 +746,9 @@ synth (P4.Located loc e0) = do
 
   P4.NameUsage nr@(P4.NameRef _ n) -> case lookupNameRef ctx nr of
     Just se -> do gt <- groundExprTy loc (seType se)
-                  pure (mk loc gt (C.EName (seBinding se)))
+                  case gt of
+                    TBlock (BPacket role) -> pure (mk loc gt (C.EPacket role))  -- a packet reference is its role literal
+                    _                     -> pure (mk loc gt (C.EName (seBinding se)))
     Nothing | not (P4.nameRefAbsolute nr), Just (_, oi) <- resolveObject ctx n
             , let hd = odHead oi; targVts = odTypeArgs oi -> do
       -- A name denoting an instantiated object, used in instantiation-arg
@@ -1074,6 +1076,7 @@ checkCtorArg s p a = do
         (BControl eh et, BControl ah at) -> structuralApply l s' eh et ah at
         (BPackage eh et, BPackage ah at) | eh == ah -> unifyTArgs l s' et at
         (BExtern  eh et, BExtern  ah at) | eh == ah -> unifyTArgs l s' et at
+        (BPacket  r1,     BPacket  r2)    | r1 == r2 -> pure s'
         (BSet x,         BSet y)                    -> unifyInto l s' x y
         _                                           -> throwError (CtorArgKindMismatch pn l)
   case substVar s (cpaType p) of
@@ -1138,7 +1141,9 @@ elabCtorArgs loc headN explicitVts args = do
         Just et | not (null (etCtors et)) -> do
                     (eps, ord) <- selectExternCtor loc headN (etCtors et) args
                     foldArgs (map toECP eps) ord
-        _ -> (,) seed <$> (argExprs args >>= mapM synth)   -- no constructor signature to check against
+        _ | Set.member headN (geConstructable ge) ->
+              (,) seed <$> (argExprs args >>= mapM synth)   -- constructable with no explicit ctor signature (an extern object)
+          | otherwise -> throwError (NotConstructable headN loc)  -- a control/parser TYPE prototype (no body) or an undefined head: nothing to instantiate
   -- Record the inferred type arguments when every type parameter is determined
   -- by the substitution; otherwise (e.g. a package whose @optional block params
   -- are omitted, leaving their type parameters unconstrained) record the
@@ -1226,8 +1231,8 @@ method loc recv m tys rawArgs = do
                   ovs@(_ : _) -> reorderNamedArgs m ovs rawArgs
                   []          -> argExprs rawArgs
  case m of
-  "emit"      -> flatArgs >>= \args -> arg1 args $ \a -> do a' <- synth a; pure (mk loc TVoid (C.EEmit a'))
-  "extract"   -> flatArgs >>= \args -> case args of   -- extract always returns void; skip-form carries its type T
+  "emit"      -> requirePacketRole PacketOut >> flatArgs >>= \args -> arg1 args $ \a -> do a' <- synth a; pure (mk loc TVoid (C.EEmit a'))
+  "extract"   -> requirePacketRole PacketIn >> flatArgs >>= \args -> case args of   -- extract always returns void; skip-form carries its type T
     [a]     | isDontCare a -> do t <- onlyTargVal loc m tys
                                  pure (mk loc TVoid (C.EExtractDiscard t Nothing))
             | otherwise    -> do a' <- synth a
@@ -1239,10 +1244,12 @@ method loc recv m tys rawArgs = do
                                  sz' <- check (TVal (TBits 32)) sz
                                  pure (mk loc TVoid (C.EExtract a' (Just sz')))
     _ -> throwError (ArityError m loc)
-  "lookahead" -> flatArgs >>= \args -> noArg args $ do t <- onlyTarg loc m tys; gt <- groundExprTy loc t
-                                                       pure (mk loc gt C.ELookahead)
-  "advance"   -> flatArgs >>= \args -> arg1 args $ \a -> do a' <- check (TVal (TBits 32)) a; pure (mk loc TVoid (C.EAdvance a'))
-  "length"    -> flatArgs >>= \args -> noArg args $ pure (mk loc (TVal (TBits 32)) C.ELength)  -- packet_in.length() : bit<32>
+  "lookahead" -> requirePacketRole PacketIn >> flatArgs >>= \args -> noArg args $ do
+                   t  <- onlyTarg loc m tys
+                   gt <- groundExprTy loc t
+                   pure (mk loc gt C.ELookahead)
+  "advance"   -> requirePacketRole PacketIn >> flatArgs >>= \args -> arg1 args $ \a -> do a' <- check (TVal (TBits 32)) a; pure (mk loc TVoid (C.EAdvance a'))
+  "length"    -> requirePacketRole PacketIn >> flatArgs >>= \args -> noArg args $ pure (mk loc (TVal (TBits 32)) C.ELength)  -- packet_in.length() : bit<32>
   "isValid"   -> flatArgs >>= \args -> noArg args $ do r' <- synth recv; _ <- requireHeaderish r'
                                                        pure (mk loc (TVal TBool) (C.EIsValid r'))
   "setValid"  -> flatArgs >>= \args -> noArg args $ do r' <- synth recv; _ <- requireHeaderish r'
@@ -1291,6 +1298,15 @@ method loc recv m tys rawArgs = do
       case path recv >>= resolveStateful ctx of
         Just (sref, kind, mElem) -> k sref kind mElem
         Nothing                  -> archMethod
+    -- A packet method requires a receiver of the matching packet role; a
+    -- wrong-role packet (extract on packet_out / emit on packet_in) or a
+    -- non-packet receiver is a loud type error. The Core node stays operand-less
+    -- (role implied), so the check is the only thing that consumes the receiver.
+    requirePacketRole want = do
+      r' <- synth recv
+      case C.exprType (r' :: C.Expr x) of
+        TBlock (BPacket got) | got == want -> pure ()
+        et                                 -> throwError (PacketRoleMismatch want (widenExprTy et) loc)
     -- isValid/setValid/setInvalid are defined only on headers and header unions.
     requireHeaderish r' = do
       vt <- valTy loc r'
@@ -1351,8 +1367,12 @@ resolveExtern recv method' explicitTargs rawArgs loc = do
       Nothing -> throwError (UnknownExtern method')
   (em, ordered) <- selectExternOverload loc method' cands rawArgs
   args0  <- mapM synth ordered
-  paramTys <- mapM (requireVal loc . substVar extSub . epType) (emParams em)
-  argTys <- mapM externArgType args0
+  -- Only value parameters take part in value-type unification/coercion; a block
+  -- parameter (a packet_in / packet_out handle, §7.2.1) threads its argument
+  -- through untouched and contributes no method-type-variable binding.
+  let valueArgs = [ (p, a) | (p, a) <- zip (emParams em) args0, isValueParam p ]
+  paramTys <- mapM (requireVal loc . substVar extSub . epType . fst) valueArgs
+  argTys   <- mapM (externArgType . snd) valueArgs
   mSub   <- bindMethodTypeParams loc method' (emTypeParams em) paramTys argTys explicitTargs
   let sub = Map.union mSub extSub
   args'  <- zipWithM (processExternArg loc sub) (emParams em) args0
@@ -1360,6 +1380,7 @@ resolveExtern recv method' explicitTargs rawArgs loc = do
   pure ResolvedExtern { reHead = hd, reMethod = method', reObject = mObj, reObjName = mName
                       , reArgs = args', reReturn = rt, reLoc = loc }
   where
+    isValueParam p = case epType p of RVal{} -> True; _ -> False
     -- the (open) value type of an already-synthesized extern argument
     externArgType :: C.Expr x -> Elab OpenVType
     externArgType a = case C.exprType a of
@@ -1409,18 +1430,27 @@ bindMethodTypeParams loc callee tparams paramTys argTys explicit
 -- args are l-values required to equal it (the type variable an out-param pins is
 -- already bound from this l-value's type).
 processExternArg :: P4.Location -> Map TyVar OpenVType -> ExternParam -> C.Expr x -> Elab (C.Expr x)
-processExternArg loc sub p a = do
-  pvt <- ensureGround loc =<< requireVal loc (substVar sub (epType p))
-  case epDir p of
-    Just P4.Out   -> lvalue pvt
-    Just P4.InOut -> lvalue pvt
-    _             -> coerceTo (TVal pvt) a
+processExternArg loc sub p a = case substVar sub (epType p) of
+  -- A block parameter (packet_in / packet_out handle): the argument is a handle
+  -- node (e.g. 'C.EPacket'), threaded through untouched after a role/kind check.
+  RBlk bt -> requireBlockArg bt >> pure a
+  rty     -> do
+    pvt <- ensureGround loc =<< requireVal loc rty
+    case epDir p of
+      Just P4.Out   -> lvalue pvt
+      Just P4.InOut -> lvalue pvt
+      _             -> coerceTo (TVal pvt) a
   where
     lvalue pvt = do
       requireLValue loc a
       av <- valTy loc a
       if av == pvt then pure a
       else throwError (TypeMismatch (vacuous av) (vacuous pvt) loc)
+    requireBlockArg bt = case (bt, C.exprType a) of
+      (BPacket want, TBlock (BPacket got)) | want == got -> pure ()
+      (BPacket want, et)                                 -> throwError (PacketRoleMismatch want (widenExprTy et) loc)
+      (_,            TBlock _)                            -> pure ()   -- other block handle args accepted structurally
+      (_,            et)                                 -> throwError (NotABlock (widenExprTy et) loc)
 
 -- | An assignable l-value: a runtime variable/parameter, or a field / stack
 -- pseudo-field / index / slice selection rooted at one.

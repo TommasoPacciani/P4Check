@@ -18,7 +18,7 @@ module Runtime.Cast
 import Grisette hiding ((.==), (./=), width)
 import Grisette.Unified
 import Data.Functor.Identity (Identity(..))
-import Runtime.Type
+import Foundation.Type
 import Runtime.Value
 import Runtime.Env
 import qualified Runtime.ValueOps as VO

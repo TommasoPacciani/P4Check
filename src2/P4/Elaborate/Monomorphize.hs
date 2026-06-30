@@ -28,7 +28,7 @@ import qualified Data.Map.Strict as Map
 
 import           Surface.Ast (Name)
 import           Runtime.Object (ObjectId)
-import           Runtime.Stateful.Types (StatefulSchemaId(..), Carrier(..), statefulSchemaId)
+import           Foundation.Stateful (StatefulSchemaId(..), StatefulKind(..), Carrier(..), statefulSchemaId)
 import           Runtime.Stateful.Instance (ExternInstance(..))
 import qualified Core as C
 import qualified Core as S
@@ -47,10 +47,10 @@ data MonoProgram x = MonoProgram
   { mpDecls           :: ![D.Decl x]
   , mpExternInstances :: ![(StatefulSchemaId, ExternInstance)]
   , mpObjects         :: ![(String, ObjectId)]
-  , mpAbstractMethods :: ![(ObjectId, [D.Decl x])]
-    -- ^ per-instance abstract-method implementations (from each instance's
-    -- object initializer), FQN-qualified and keyed by 'ObjectId' so the
-    -- evaluator can invoke them.
+  , mpAbstractMethods :: ![(ObjectId, ([D.Decl x], Maybe StatefulSchemaId))]
+    -- ^ per-instance object-initializer denotation, FQN-qualified and keyed by
+    -- 'ObjectId': the abstract-method implementations plus (T3-A) the
+    -- 'StatefulSchemaId' of any @Register@ bound at construction.
   , mpStages          :: ![StageNode]
   }
 
@@ -58,6 +58,7 @@ monomorphize :: forall x. Data x
              => Map (DeclScope, StatefulSchemaId) ExternInstance
              -> D.Program x -> InstanceGraph x -> MonoProgram x
 monomorphize instances (D.Program _ _ decls) g =
+    assertControlNameUniqueness $
     assertNoGenerative
     MonoProgram
       { mpDecls           = passthrough ++ concatMap fst perNode
@@ -65,7 +66,8 @@ monomorphize instances (D.Program _ _ decls) g =
       , mpObjects = [ (renderFQN (inFQN n), inObjectId n) | n <- nodes ]
                       ++ Map.toList (igObjects g)
       , mpAbstractMethods =
-          [ (inObjectId n, map (substRefs (parentFQN (inFQN n))) (inInit n))
+          [ (inObjectId n, ( map (substRefs (parentFQN (inFQN n))) (inInit n)
+                           , boundRegisterOf n ))
           | n <- nodes, not (null (inInit n)) ]
       , mpStages  = igStages g
       }
@@ -88,11 +90,11 @@ monomorphize instances (D.Program _ _ decls) g =
       | n <- nodes
       , res <- case inKind n of
                  IKControl -> case Map.lookup (inTypeHead n) controls of
-                                Just c  -> [(instantiateControl (inFQN n) c, blockSeeds (inTypeHead n) (inFQN n))]
+                                Just c  -> [(instantiateControl (inFQN n) (inControlFQN n) c, blockSeeds (inTypeHead n) (inFQN n) (inControlFQN n))]
                                 Nothing -> error ("monomorphize: control instance '" ++ renderFQN (inFQN n)
                                                   ++ "' references unknown control type '" ++ inTypeHead n ++ "'")
                  IKParser  -> case Map.lookup (inTypeHead n) parsers of
-                                Just p  -> [(instantiateParser (inFQN n) p, blockSeeds (inTypeHead n) (inFQN n))]
+                                Just p  -> [(instantiateParser (inFQN n) (inControlFQN n) p, blockSeeds (inTypeHead n) (inFQN n) (inControlFQN n))]
                                 Nothing -> error ("monomorphize: parser instance '" ++ renderFQN (inFQN n)
                                                   ++ "' references unknown parser type '" ++ inTypeHead n ++ "'")
                  IKExtern  -> []
@@ -104,6 +106,15 @@ monomorphize instances (D.Program _ _ decls) g =
     fqn :: FQN -> Name -> Name
     fqn (FQN xs) nm = renderFQN (FQN (xs ++ [nm]))
 
+    -- Qualify a control-plane name into the enclosing instance's control
+    -- namespace: an ABSOLUTE @name (leading-dot) is already fully qualified and
+    -- passes through; a relative name (and the source-identifier default) is
+    -- prefixed by the control FQN and becomes itself absolute.
+    qualCP :: FQN -> C.CPName -> C.CPName
+    qualCP base cp
+      | C.cpnAbsolute cp = cp
+      | otherwise        = cp { C.cpnName = fqn base (C.cpnName cp), C.cpnAbsolute = True }
+
     -- The parent (enclosing-block-instance) path of a node's FQN: drop the
     -- node's own final component. An extern instance's abstract method is a
     -- closure over its ENCLOSING block, so its generative refs are substituted
@@ -112,32 +123,47 @@ monomorphize instances (D.Program _ _ decls) g =
     parentFQN :: FQN -> FQN
     parentFQN (FQN xs) = FQN (if null xs then [] else init xs)
 
+    -- T3-A: a TNA @RegisterAction@ is constructed over a @Register@; bind its
+    -- 'ObjectId' to that register's 'StatefulSchemaId'. The register is a sibling
+    -- instance (same enclosing block), so its FQN is @parentFQN(RA) ++ [regName]@
+    -- and its schema id is the SAME @statefulSchemaId/fqn@ formula the storage
+    -- uses — byte-identical, no cross-reference needed. (A @DirectRegisterAction@'s
+    -- per-table-entry register is bound in T5, so it is not matched here.)
+    boundRegisterOf :: InstanceNode x -> Maybe StatefulSchemaId
+    boundRegisterOf n
+      | inTypeHead n == "RegisterAction"
+      , (regName : _) <- [ nm | arg <- inCtorArgs n, C.EInstance nm <- [C.eNode arg] ]
+      = Just (statefulSchemaId StatefulRegister (fqn (parentFQN (inFQN n)) regName))
+      | otherwise = Nothing
+
     -- (a) Instantiate one control: rewrite all generative uses, rename the
     -- generative binders (control name + hoisted local action/table/value_set
     -- names). Table-owned counter/meter/impl refs live inside the table and are
     -- rewritten by 'substRefs' along with everything else — no special case.
-    instantiateControl :: FQN -> D.Control x -> [D.Decl x]
-    instantiateControl f c =
-      let ctrl' = D.DControl c { D.ctrlName       = renderFQN f
+    instantiateControl :: FQN -> FQN -> D.Control x -> [D.Decl x]
+    instantiateControl idF cpF c =
+      let ctrl' = D.DControl c { D.ctrlName       = renderFQN idF
                                , D.ctrlCtorParams = []
                                , D.ctrlLocals     = [ d | d@D.DVar{}   <- D.ctrlLocals c ]
                                                  ++ [ d | d@D.DConst{} <- D.ctrlLocals c ]
-                               , D.ctrlApply      = substRefs f (D.ctrlApply c) }
-          actDs = [ D.DAction (substRefs f a) { D.actName = fqn f (D.actName a) }
+                               , D.ctrlApply      = substRefs idF (D.ctrlApply c) }
+          actDs = [ D.DAction (substRefs idF a) { D.actName   = fqn idF (D.actName a)
+                                                , D.actCPName = qualCP cpF (D.actCPName a) }
                   | D.DAction a <- D.ctrlLocals c ]
-          tblDs = [ D.DTable (substRefs f t) { D.tblName = fqn f (D.tblName t) }
-                  | D.DTable t <- D.ctrlLocals c ]
-          vsDs  = [ D.DValueSet loc (fqn f n) cols sz | D.DValueSet loc n cols sz <- D.ctrlLocals c ]
+          tblDs = [ D.DTable t' { D.tblName   = fqn idF (D.tblName t')
+                                , D.tblCPName = qualCP cpF (D.tblCPName t') }
+                  | D.DTable t <- D.ctrlLocals c, let t' = substRefs idF t ]
+          vsDs  = [ D.DValueSet loc (fqn idF n) (qualCP cpF cp) cols sz | D.DValueSet loc n cp cols sz <- D.ctrlLocals c ]
       in ctrl' : actDs ++ tblDs ++ vsDs
 
-    instantiateParser :: FQN -> D.ParserDef x -> [D.Decl x]
-    instantiateParser f p =
-      let prs' = D.DParser p { D.prsName       = renderFQN f
+    instantiateParser :: FQN -> FQN -> D.ParserDef x -> [D.Decl x]
+    instantiateParser idF cpF p =
+      let prs' = D.DParser p { D.prsName       = renderFQN idF
                              , D.prsCtorParams = []
                              , D.prsLocals     = [ d | d@D.DVar{}   <- D.prsLocals p ]
                                               ++ [ d | d@D.DConst{} <- D.prsLocals p ]
-                             , D.prsStates     = substRefs f (D.prsStates p) }
-          vsDs = [ D.DValueSet loc (fqn f n) cols sz | D.DValueSet loc n cols sz <- D.prsLocals p ]
+                             , D.prsStates     = substRefs idF (D.prsStates p) }
+          vsDs = [ D.DValueSet loc (fqn idF n) (qualCP cpF cp) cols sz | D.DValueSet loc n cp cols sz <- D.prsLocals p ]
       in prs' : vsDs
 
     -- Top-level stateful seeds: carried through once, bare-keyed (shared tier).
@@ -151,19 +177,20 @@ monomorphize instances (D.Program _ _ decls) g =
     -- 'cId' is 'schemaIdOf' of the lowered (now Shared) ref, i.e.
     -- @statefulSchemaId kind (fqn f name)@, byte-identical to what 'substRefs'
     -- makes the body refs resolve to.
-    blockSeeds :: Name -> FQN -> [(StatefulSchemaId, ExternInstance)]
-    blockSeeds t f =
+    blockSeeds :: Name -> FQN -> FQN -> [(StatefulSchemaId, ExternInstance)]
+    blockSeeds t idF cpF =
       [ (newSid, ei { eiCarrier = (eiCarrier ei) { cId = newSid }
-                    , eiName    = fqn f (eiName ei) })
+                    , eiName    = fqn idF (eiName ei)
+                    , eiCPName  = qualCP cpF (eiCPName ei) })
       | ((InBlock t', _), ei) <- Map.toList instances, t' == t
-      , let newSid = statefulSchemaId (eiKind ei) (fqn f (eiName ei)) ]
+      , let newSid = statefulSchemaId (eiKind ei) (fqn idF (eiName ei)) ]
 
     -- Post-monomorphization invariant (no silent fallback): every reference is
     -- now 'Shared'. A surviving 'Generative' ref/stateful-ref means a use was
     -- not reached by 'substRefs' (or a binder/use pairing drifted) — fail loud.
     assertNoGenerative :: MonoProgram x -> MonoProgram x
     assertNoGenerative mp =
-      let inDecls    = mpDecls mp ++ concatMap snd (mpAbstractMethods mp)
+      let inDecls    = mpDecls mp ++ concatMap (fst . snd) (mpAbstractMethods mp)
           genRefs    = [ C.refName r | r <- listify (\r -> C.refScope r == C.Generative) inDecls ]
           genStatefs = [ C.srName  s | s <- listify (\s -> C.srScope  s == C.Generative) inDecls ]
           stray      = genRefs ++ genStatefs
@@ -171,3 +198,29 @@ monomorphize instances (D.Program _ _ decls) g =
            then mp
            else error ("monomorphize: " ++ show (length stray)
                        ++ " unsubstituted generative reference(s) survived: " ++ show stray)
+
+    -- Authoritative control-plane name collision check (P4 spec: each control
+    -- plane name refers to at most one controllable entity). Over the fully
+    -- stamped program, gather every EXPOSED (non-@hidden) controllable entity's
+    -- fully-qualified control name and assert uniqueness — subsuming intra- and
+    -- cross-instance @name collisions and illegal repeated direct invocation of
+    -- a controllable type. Match-field (key) names are addressed RELATIVE to
+    -- their table, not globally, so they are not part of this set (one field
+    -- name may key many tables). Fails loud before evaluation.
+    assertControlNameUniqueness :: MonoProgram x -> MonoProgram x
+    assertControlNameUniqueness mp =
+      let ds      = mpDecls mp
+          vis cp  = not (C.cpnHidden cp)
+          exposed = concat
+            [ [ (C.cpnName (D.tblCPName t), "table " ++ D.tblName t)  | D.DTable t  <- ds, vis (D.tblCPName t) ]
+            , [ (C.cpnName (D.actCPName a), "action " ++ D.actName a) | D.DAction a <- ds, vis (D.actCPName a) ]
+            , [ (C.cpnName cp, "value_set " ++ n)                     | D.DValueSet _ n cp _ _ <- ds, vis cp ]
+            , [ (C.cpnName (eiCPName ei), "extern " ++ eiName ei)
+              | (_, ei) <- mpExternInstances mp, vis (eiCPName ei) ]
+            ]
+          grouped = Map.fromListWith (++) [ (cn, [d]) | (cn, d) <- exposed ]
+          dups    = [ (cn, es) | (cn, es@(_:_:_)) <- Map.toList grouped ]
+      in if null dups
+           then mp
+           else error ("monomorphize: control-plane name collision — a fully-qualified "
+                       ++ "control name identifies multiple exposed entities: " ++ show dups)

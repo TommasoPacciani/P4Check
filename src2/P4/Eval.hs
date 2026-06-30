@@ -59,6 +59,8 @@ module Eval
   , invokeCallableWith
   , invokeAbstract
   , bindAbstractMethods
+  , allocScratchCell
+  , readLRef
   , runParserStateMachine
   , readVarCell
   , notYetEval
@@ -93,12 +95,15 @@ import Runtime.Cast (coerceToType)
 import Runtime.Cell (valueToCell)
 import Runtime.Env
   ( CallExit(..), Callable, EvalCStep, EvalI, addVar, interpError
-  , popScope, pushScope, rtStepIndex )
+  , popScope, pushScope, rtStepIndex
+  , Loc, allocValue, rtStore
+  , ObjectDenotation(..) )
+import Foundation.Stateful (StatefulSchemaId)
 import Runtime.Fresh (defaultValueFromType)
 import Runtime.Monad (ControlAbort(..), catchControl, get, localEvalContext, mrgModify', throwControl)
 import Runtime.Packet (shiftBitsUp)
-import Runtime.Type (ExprTy(..))
-import Runtime.Value (Value(..))
+import Foundation.Type (ExprTy(..))
+import Runtime.Value (Value(..), Bound(..))
 
 --------------------------------------------------------------------------------
 -- Deferred-but-planned nodes (no fabrication)
@@ -166,7 +171,7 @@ invokeCallableWith :: forall x mode. EvalCStep mode
 invokeCallableWith = Call.invokeCallableWith
 
 invokeAbstract :: forall mode. EvalCStep mode
-               => ObjectId -> CA.Name -> [Either (Value mode) (LRef mode)]
+               => ObjectId -> CA.Name -> [Either (Bound mode) (LRef mode)]
                -> EvalI mode (Value mode)
 invokeAbstract = Call.invokeAbstractWith callWithArgs
 
@@ -176,15 +181,17 @@ invokeAbstract = Call.invokeAbstractWith callWithArgs
 -- denotations) when run. Keyed by 'ObjectId' then method name; consumed by
 -- 'invokeAbstract'.
 bindAbstractMethods :: forall x mode. (EvalArchExt x, EvalCStep mode)
-                    => BoundScope mode -> [(ObjectId, [D.Decl x])]
-                    -> [(ObjectId, [(String, Callable mode)])]
-bindAbstractMethods defScope = map (fmap bindBodies)
+                    => BoundScope mode -> [(ObjectId, ([D.Decl x], Maybe StatefulSchemaId))]
+                    -> [(ObjectId, ObjectDenotation mode)]
+bindAbstractMethods defScope = map (fmap bindOne)
   where
-    bindBodies ds = [ (D.fnName f, mkCallee defScope (D.fnReturn f) (D.fnParams f) [] (D.fnBody f))
+    bindOne (ds, mReg) = ObjectDenotation
+      { odMethods = [ (D.fnName f, mkCallee defScope (D.fnReturn f) (D.fnParams f) [] (D.fnBody f))
                     | D.DFunction f <- ds ]
+      , odBoundRegister = mReg }
 
 callWithArgs :: forall mode. EvalCStep mode
-             => Callable mode -> [Either (Value mode) (LRef mode)] -> EvalI mode (Value mode)
+             => Callable mode -> [Either (Bound mode) (LRef mode)] -> EvalI mode (Value mode)
 callWithArgs = Call.callWithArgsWith readLRef writeLRef
 
 mkEvalOps :: forall x mode. (EvalArchExt x, EvalCStep mode) => EvalOps x mode
@@ -257,16 +264,31 @@ mkCallee defScope returnTy params locals body argVals = do
 -- directionless take the caller-evaluated (already coerced) argument value;
 -- @out@ starts at the parameter type's default value (§6.8).
 bindParams :: forall mode. EvalCStep mode
-           => [D.CParam] -> [Value mode] -> EvalI mode ()
-bindParams params argVals =
+           => [D.CParam] -> [Bound mode] -> EvalI mode ()
+bindParams params bounds =
   sequence_ $ zipWith
-    (\(D.CParam nm ty dir _) v -> case dir of
-        Just CA.Out -> do d    <- defaultValueFromType @mode nm (ctVT ty)
-                          cell <- liftCell (valueToCell d)
-                          mrgModify' @mode (addVar nm cell)
-        _           -> do cell <- liftCell (valueToCell v)
-                          mrgModify' @mode (addVar nm cell))
-    params argVals
+    (\(D.CParam nm ty dir _) b -> case b of
+        BHandle _ -> mrgReturn ()   -- packet/instance handle: no store cell; refs are role/instance literals
+        BVal v    -> case dir of
+          Just CA.Out -> do d    <- defaultValueFromType @mode nm (ctVT ty)
+                            cell <- liftCell (valueToCell d)
+                            mrgModify' @mode (addVar nm cell)
+          _           -> do cell <- liftCell (valueToCell v)
+                            mrgModify' @mode (addVar nm cell))
+    params bounds
+
+-- | Allocate a fresh anonymous store cell holding @v@ and return its 'Loc' (an
+-- l-value root with no variable name). Used to stage @inout@/@out@ scratch
+-- operands for an abstract-method invocation — the TNA RegisterAction RMW
+-- (T3-B) reads the register lane into a scratch cell, hands its 'LRef' to
+-- 'invokeAbstract', then reads the mutated value back.
+allocScratchCell :: forall mode. EvalCStep mode => Value mode -> EvalI mode Loc
+allocScratchCell v = do
+  cell <- liftCell (valueToCell v)
+  cfg  <- get
+  let (loc, store') = allocValue cell (rtStore cfg)
+  mrgModify' @mode (\c -> c { rtStore = store' })
+  mrgReturn loc
 
 -- | After the body runs, read each @out@/@inout@ parameter's final value (to be
 -- copied back to the caller l-value); @in@/directionless contribute 'Nothing'.

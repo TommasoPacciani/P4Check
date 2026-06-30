@@ -35,7 +35,7 @@ import qualified Grisette.Unified as U
 
 import Runtime.Env (Cell(..))
 import Runtime.Monad (EvalModeStateful)
-import Runtime.Type (VType(..), ValType)
+import Foundation.Type (VType(..), ValType)
 import Runtime.Value (Value(..))
 import Runtime.Value.Conversion (valueToType)
 import Runtime.Stateful
@@ -51,7 +51,7 @@ import Runtime.Stateful
   , LaneValue
   )
 import Runtime.Stateful.Lane (StatefulLane, StatefulObject(..))
-import Runtime.Stateful.Types
+import Foundation.Stateful
 
 -- | A concrete cell index as a 'GetInteger'.
 cellIndex :: forall mode. EvalModeStateful mode => Integer -> U.GetInteger mode

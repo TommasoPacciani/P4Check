@@ -32,8 +32,11 @@ module Elaborate.Program
   ) where
 
 import           Control.Monad (foldM, zipWithM, when)
+import           Control.Monad.State (StateT, runStateT, get, put)
+import           Data.Data (Data)
+import           Data.Generics (everywhereM, mkM)
 import           Data.List (find)
-import           Data.Maybe (isJust)
+import           Data.Maybe (isJust, listToMaybe)
 import           Data.Proxy (Proxy(..))
 import           Data.Void (absurd, vacuous)
 import qualified Data.Map.Strict as Map
@@ -52,7 +55,7 @@ import           Elaborate
 import           Control.Monad.Reader (local, lift, runReaderT)
 import           Control.Monad.Except (throwError)
 import           Control.Monad.Writer (listen)
-import           Runtime.Type (VType(..), BType(..), TArg(..), ValType, OpenVType, ResolvedTy(..), ExprTy(..), TyVar(..), ObjectAnnotations(..))
+import           Foundation.Type (VType(..), BType(..), TArg(..), ValType, OpenVType, ResolvedTy(..), ExprTy(..), TyVar(..), ObjectAnnotations(..))
 import           Runtime.Env (isNoActionName)
 import           Runtime.Target (TargetModel, asProfile, tmArch, tpMatchKinds)
 import           Elaborate.Stmt (elabBlock, elabBlockCtx, bindVar)
@@ -129,16 +132,16 @@ elabMember :: ArchElab x
            => GlobalEnv -> Ctx -> P4.Located P4.Declaration
            -> Elab (Maybe (D.Decl x), Ctx)
 elabMember ge ctx (P4.Located loc d) = case d of
-  P4.ActionDeclaration _ n ps body -> do
-    a <- elabAction ctx loc n ps body
+  P4.ActionDeclaration anns n ps body -> do
+    a <- elabAction ctx loc (readObjectAnnotations anns) n ps body
     pure (Just (D.DAction a), ctx)
 
-  P4.TableDeclaration _ n keys actions entriesList inits -> do
-    t <- elabTable ctx loc n keys actions entriesList inits
+  P4.TableDeclaration anns n keys actions entriesList inits -> do
+    t <- elabTable ctx loc (readObjectAnnotations anns) n keys actions entriesList inits
     pure (Just (D.DTable t), ctx)
 
-  P4.Instantiation _ tr args n mInit -> do
-    inst <- elabInstance ge ctx loc tr args n mInit
+  P4.Instantiation anns tr args n mInit -> do
+    inst <- elabInstance ge ctx loc (readObjectAnnotations anns) tr args n mInit
     pure (Just (D.DInstance inst), ctx)
 
   P4.FunctionDeclaration _ retTr n tps ps body
@@ -168,12 +171,13 @@ elabMember ge ctx (P4.Located loc d) = case d of
     mi <- traverse (inCtx ctx . check (TVal vt)) mInit
     pure (Just (D.DVar loc n vt mi), bindVar ctx n (C.BVar n) rt Dynamic)
 
-  P4.ValueSetDeclaration _ tr sizeE n -> do
+  P4.ValueSetDeclaration anns tr sizeE n -> do
     rt   <- resolveType (ctxScope ctx) (P4.locVal tr)
     vt   <- ensureGround loc =<< requireVal loc rt
     sz   <- ctkInt ctx (P4.locVal sizeE)
     cols <- valueSetSchema ctx ge vt
-    pure (Just (D.DValueSet loc n cols sz), bindVar ctx n (C.BVar n) (RBlk (BSet (fmap absurd vt))) Dynamic)
+    let cp = C.resolveCPName (readObjectAnnotations anns) n
+    pure (Just (D.DValueSet loc n cp cols sz), bindVar ctx n (C.BVar n) (RBlk (BSet (fmap absurd vt))) Dynamic)
 
   P4.Declaration_TypeDeclaration (P4.PackageTypeDeclaration _ n tps ps) -> do
     -- A package has no runtime body; it survives into Core as a structural
@@ -222,14 +226,21 @@ elabControl tm ge loc (P4.ControlTypeDeclaration _ name tps params) ctorPs local
   ctxC               <- withParams ctx0 Ctk (ctorPs ++ params)
   ctorCps            <- cParams ctxC ctorPs
   paramCps           <- cParams ctxC params
+  -- §sec-direct-invocation: rewrite each `T.apply(...)` on a control/parser TYPE
+  -- head into a per-site synthetic local instance + a receiver pointing at it,
+  -- before the block symbol table is built, so the synthetics are ordinary
+  -- locals from here on.
+  let localInsts = Set.fromList [ n | P4.Instantiation _ _ _ n _ <- map P4.locVal locals ]
+  (synth, body')      <- desugarDirectInvocations ge localInsts body
+  let locals'         = locals ++ synth
   -- Predeclaration prepass (faults 3/7): build the block's symbol table from its
   -- surface locals and install it as 'ctxBlock' BEFORE members/initializers are
   -- elaborated, so the scoped resolvers see block-locals as the 'Generative' tier
   -- (and forward references within the block resolve).
-  blk                <- blockEnvFor ge (ctxScope ctxC) (map P4.locVal locals)
+  blk                <- blockEnvFor ge (ctxScope ctxC) (map P4.locVal locals')
   let ctxB            = ctxC { ctxBlock = blk }
-  (ctxAfter, localDs) <- threadMembers ge ctxB locals
-  apply'             <- elabBlock ctxAfter (blockDecls body)
+  (ctxAfter, localDs) <- threadMembers ge ctxB locals'
+  apply'             <- elabBlock ctxAfter (blockDecls body')
   pure D.Control
     { D.ctrlName = name, D.ctrlTypeParams = tps
     , D.ctrlCtorParams = ctorCps, D.ctrlParams = paramCps
@@ -244,14 +255,72 @@ elabParser tm ge loc (P4.ParserTypeDeclaration _annots name tps params) ctorPs l
   ctxP               <- withParams ctx0 Ctk (ctorPs ++ params)
   ctorCps            <- cParams ctxP ctorPs
   paramCps           <- cParams ctxP params
-  blk                <- blockEnvFor ge (ctxScope ctxP) (map P4.locVal locals)
+  let localInsts = Set.fromList [ n | P4.Instantiation _ _ _ n _ <- map P4.locVal locals ]
+  (synth, states0)    <- desugarDirectInvocations ge localInsts states
+  let locals'         = locals ++ synth
+  blk                <- blockEnvFor ge (ctxScope ctxP) (map P4.locVal locals')
   let ctxB            = ctxP { ctxBlock = blk }
-  (ctxAfter, localDs) <- threadMembers ge ctxB locals
-  states'            <- mapM (elabState ctxAfter) states
+  (ctxAfter, localDs) <- threadMembers ge ctxB locals'
+  states'            <- mapM (elabState ctxAfter) states0
   pure D.ParserDef
     { D.prsName = name, D.prsTypeParams = tps
     , D.prsCtorParams = ctorCps, D.prsParams = paramCps
     , D.prsLocals = localDs, D.prsStates = states', D.prsLoc = loc }
+
+-- | §sec-direct-invocation desugaring: a surface-to-surface rewrite over a
+-- control/parser body that turns each @T.apply(...)@ on a control/parser TYPE
+-- head into (1) a per-occurrence synthetic local instance @\@name("T") T() Tdi;@
+-- and (2) a rewrite of that exact receiver to the fresh binder. Returns the
+-- synthetic instances (in source order) and the rewritten body. Per the P4 spec
+-- repeated direct invocation in one scope yields DISTINCT instances sharing only
+-- the control name @T@, so binders are per-site fresh (a @\$@ marker no source
+-- identifier can contain) and never coalesced; the illegal case (a controllable
+-- @T@ invoked twice) is caught by the control-name uniqueness check after
+-- monomorphization, not by collapsing instances here.
+desugarDirectInvocations
+  :: forall b. Data b
+  => GlobalEnv -> Set.Set P4.Name -> b -> Elab ([P4.Located P4.Declaration], b)
+desugarDirectInvocations ge localInsts body =
+  (\(body', synth) -> (synth, body')) <$> runStateT (everywhereM (mkM rewriteSite) body) []
+  where
+    -- A receiver names a direct invocation iff it is a control/parser TYPE head
+    -- not shadowed by an in-scope instance binding (block-local or top-level);
+    -- 'resolveApply' gives those instances precedence, so a `T.apply` where an
+    -- instance `T` is in scope must resolve to the instance and stay untouched.
+    directApplicable :: P4.Name -> Bool
+    directApplicable t =
+         Map.member t (geApplyTypes ge)
+      && not (t `Set.member` localInsts)
+      && not (Map.member t (geApply ge))
+
+    -- The directly-invoked type and the type ref to instantiate it by: a plain
+    -- receiver gives an unspecialized 'TypeName'; a 'SpecializedName' (a generic
+    -- direct invocation @T<targs>.apply@) carries its type arguments into a
+    -- 'SpecializedType', so the synthetic instance has the full type identity.
+    directReceiver :: P4.Expression -> Maybe (P4.Name, P4.TypeRef)
+    directReceiver = \case
+      P4.NameUsage (P4.NameRef False t)          -> Just (t, P4.TypeName (P4.NameRef False t))
+      P4.SpecializedName (P4.NameRef False t) tas -> Just (t, P4.SpecializedType (P4.NameRef False t) tas)
+      _                                          -> Nothing
+
+    rewriteSite :: P4.Located P4.Expression
+                -> StateT [P4.Located P4.Declaration] Elab (P4.Located P4.Expression)
+    rewriteSite (P4.Located loc (P4.Call callee targs args))
+      | P4.BinaryOperation P4.Member instE mE   <- P4.locVal callee
+      , P4.NameUsage (P4.NameRef False "apply")  <- P4.locVal mE
+      , Just (t, tref0)                          <- directReceiver (P4.locVal instE)
+      , directApplicable t = do
+          synth <- get
+          let binder  = t ++ "$di" ++ show (length synth)        -- per-site, collision-proof
+              tref    = P4.Located (P4.locPos instE) tref0
+              inst    = P4.Located loc (P4.Instantiation [P4.AnnName t] tref [] binder Nothing)
+              callee' = P4.Located (P4.locPos callee)
+                          (P4.BinaryOperation P4.Member
+                             (P4.Located (P4.locPos instE) (P4.NameUsage (P4.NameRef False binder)))
+                             mE)
+          put (synth ++ [inst])
+          pure (P4.Located loc (P4.Call callee' targs args))      -- apply's own targs kept here
+    rewriteSite e = pure e
 
 -- | A parser state: elaborate its statement block (threading Γ so the
 -- transition can see state-local bindings), then its terminating transition.
@@ -330,14 +399,14 @@ elabKeyset ctx loc tys keys
 --------------------------------------------------------------------------------
 
 elabAction :: ArchElab x
-           => Ctx -> P4.Location -> P4.Name -> [P4.Located P4.Parameter]
+           => Ctx -> P4.Location -> ObjectAnnotations -> P4.Name -> [P4.Located P4.Parameter]
            -> P4.BlockStatement -> Elab (D.Action x)
-elabAction ctx loc n params body = do
+elabAction ctx loc anns n params body = do
   let ctx0 = pushScope ctx
   ctxA  <- withParams ctx0 Dynamic params
   body' <- elabBlock ctxA (blockDecls body)
   cps   <- cParams ctx params
-  pure (D.Action n cps body' loc)
+  pure (D.Action n (C.resolveCPName anns n) cps body' loc)
 
 -- | Elaborate a function body. The caller is responsible for having bound the
 -- function's type parameters into @ctx@ (via 'withTypeParamsIf') when generic.
@@ -405,10 +474,10 @@ withConcreteTypeParams bs ctx =
 --------------------------------------------------------------------------------
 
 elabInstance :: ArchElab x
-             => GlobalEnv -> Ctx -> P4.Location -> P4.Located P4.TypeRef
+             => GlobalEnv -> Ctx -> P4.Location -> ObjectAnnotations -> P4.Located P4.TypeRef
              -> P4.ArgumentList -> P4.Name -> Maybe P4.ObjectInitializer
              -> Elab (D.Instance x)
-elabInstance ge ctx loc tr args name mInit = do
+elabInstance ge ctx loc anns tr args name mInit = do
   let geo = ctxEnv ctx
   (headN, targVts) <- case resolveObject ctx name of
                         Just (_, oi) -> pure (odHead oi, odTypeArgs oi)
@@ -432,7 +501,8 @@ elabInstance ge ctx loc tr args name mInit = do
               Nothing    -> pure []
               Just inits -> snd <$> threadMembers ge (pushScope ctx) inits
   pure D.Instance
-    { D.instName = name, D.instTypeHead = headN, D.instTypeArgs = targs
+    { D.instName = name, D.instCPName = C.resolveCPName anns name
+    , D.instTypeHead = headN, D.instTypeArgs = targs
     , D.instArgs = args', D.instInit = initDs, D.instLoc = loc }
 
 --------------------------------------------------------------------------------
@@ -440,9 +510,9 @@ elabInstance ge ctx loc tr args name mInit = do
 --------------------------------------------------------------------------------
 
 elabTable :: ArchElab x
-          => Ctx -> P4.Location -> P4.Name -> [P4.KeyElement] -> [P4.ActionRef]
+          => Ctx -> P4.Location -> ObjectAnnotations -> P4.Name -> [P4.KeyElement] -> [P4.ActionRef]
           -> P4.EntriesList -> [P4.TableInitializer] -> Elab (D.Table x)
-elabTable ctx loc n keys actions (P4.EntriesList _ entriesConst entries) inits = do
+elabTable ctx loc anns n keys actions (P4.EntriesList _ entriesConst entries) inits = do
   keys'    <- mapM (elabKey ctx) keys
   actions' <- mapM (elabActionListRef ctx) actions
   let actionDefaultOnly = [ P4.AnnDefaultOnly `elem` anns | P4.ActionRef anns _ _ _ <- actions ]
@@ -473,7 +543,7 @@ elabTable ctx loc n keys actions (P4.EntriesList _ entriesConst entries) inits =
                                id
                                (find (isNoActionName . C.refName . D.arName) actions'))
   pure D.Table
-    { D.tblName = n, D.tblKeys = keys', D.tblActions = actions'
+    { D.tblName = n, D.tblCPName = C.resolveCPName anns n, D.tblKeys = keys', D.tblActions = actions'
     , D.tblActionDefaultOnly = actionDefaultOnly
     , D.tblDefault = implicitDefault, D.tblEntries = entries', D.tblConst = entriesConst
     , D.tblLargestPriorityWins = tpsLargestPriorityWins props
@@ -489,7 +559,7 @@ elabKey :: forall x. ArchElab x => Ctx -> P4.KeyElement -> Elab (D.TableKey x)
 elabKey ctx (P4.KeyElement expr matchKind anns) = do
   e'  <- inCtx ctx (synth expr)
   kmk <- elabMatchKind ctx matchKind
-  pure (D.TableKey e' kmk (oaControlPlaneName (readObjectAnnotations anns)))
+  pure (D.TableKey e' kmk (C.keyControlName (readObjectAnnotations anns) e'))
 
 -- | Convert a surface match-kind name into the typed 'KeyMatchKind', validating
 -- value match kinds against this architecture's enabled subset (fail-loud, no
@@ -658,7 +728,7 @@ elabBoundActionRef ctx aname rawArgs = case resolveCallable ctx aname of
     | otherwise            -> throwError (NotInScope aname)
 
 elabEntry :: ArchElab x => Ctx -> [ValType] -> P4.Entry -> Elab (D.Entry x)
-elabEntry ctx keyTys (P4.Entry isConst mPrio keyset (P4.ActionRef _ (P4.NameRef _ aname) rawArgs _) _) = do
+elabEntry ctx keyTys (P4.Entry isConst mPrio keyset (P4.ActionRef _ (P4.NameRef _ aname) rawArgs _) anns) = do
   -- §13.2.1.3: one keyset pattern per table-key column.
   ks'   <- case keyTys of
              [t] -> let lk = case P4.locVal keyset of
@@ -670,8 +740,12 @@ elabEntry ctx keyTys (P4.Entry isConst mPrio keyset (P4.ActionRef _ (P4.NameRef 
                                  _           -> [keyset]
                     in elabKeyset ctx (P4.locPos keyset) keyTys cols
   ar'   <- elabBoundActionRef ctx aname rawArgs
-  prio' <- traverse (inCtx ctx . synth) mPrio
-  pure (D.Entry ks' ar' prio' isConst)
+  -- 'enPriority' is the spec @priority = N :@ syntax; 'enAnnPriority' is the
+  -- BMv2 @\@priority(N)@ annotation (the first one on the entry). Both are synthed
+  -- the same way; whether the annotation is honored is a target choice.
+  prio'    <- traverse (inCtx ctx . synth) mPrio
+  annPrio' <- traverse (inCtx ctx . synth) (listToMaybe [ e | P4.AnnPriority e <- anns ])
+  pure (D.Entry ks' ar' prio' annPrio' isConst)
 
 --------------------------------------------------------------------------------
 -- Helpers

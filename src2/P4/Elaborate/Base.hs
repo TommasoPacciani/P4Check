@@ -76,11 +76,11 @@ import           GHC.Generics (Generic)
 import           Grisette (Mergeable(..), MergingStrategy(..))
 import           Grisette.Unified (EvalModeTag(..))
 import qualified Surface.Ast as P4
-import           Runtime.Type
-  ( VType(..), TyVar(..), ValType, OpenVType, OpenBType, ExprTy(..), ResolvedTy(..) )
+import           Foundation.Type
+  ( VType(..), TyVar(..), ValType, OpenVType, OpenBType, ExprTy(..), ResolvedTy(..), PacketRole(..) )
 import           Runtime.Value (Value, Bound)
 import           Runtime.Env (ExternType, ExternMethod)
-import           Runtime.Stateful.Types (StatefulSchemaId, StatefulKind)
+import           Foundation.Stateful (StatefulSchemaId, StatefulKind)
 import           Runtime.Stateful.Instance (ExternInstance)
 import           Runtime.Object (ObjectId)
 import           Runtime.Target (TargetModel)
@@ -144,7 +144,7 @@ recordFunInst f ts = tell (ElabOut [] (Set.singleton (f, ts)))
 -- Open elaboration types & grounding
 --------------------------------------------------------------------------------
 
--- 'ResolvedTy' (the open expression type) is defined in "Runtime.Type" and
+-- 'ResolvedTy' (the open expression type) is defined in "Foundation.Type" and
 -- re-exported here; the grounding/narrowing funnels live below.
 
 -- | Narrow a resolved type to a value type, else 'NotAValue'.
@@ -204,7 +204,6 @@ data GlobalEnv = GlobalEnv
   , geConsts      :: Map P4.Name (ValType, Maybe (Value 'C))           -- ^ top-level constants: declared type + folded compile-time value (§18.2)
   , geFuns        :: Map P4.Name ([P4.Name], [Param], ResolvedTy)      -- ^ functions/actions: type params, value params (with defaults), return
   , geApply       :: Map P4.Name [Param]                               -- ^ control/parser instance -> apply params (with defaults)
-  , geDirectApply :: Map P4.Name [Param]
   , geApplyTypes  :: Map P4.Name ([P4.Name], [Param])                  -- ^ control/parser TYPE -> (type params, apply params); the interface signature for §sec-target-instantiation structural conformance of constructor arguments
   , geCtor        :: Map P4.Name [Param]                               -- ^ control/parser instance -> constructor params (derived from 'geCtorSig')
   , geCtorSig     :: Map P4.Name [Param]                               -- ^ constructable TYPE -> constructor params (control/parser; source of truth for 'geCtor')
@@ -347,13 +346,14 @@ resolveCallable ctx nm
   | otherwise                                       = Nothing
 
 -- | Resolve a control/parser instance name to its @apply@ parameter signature +
--- a 'Ref'. A block-local sub-instance is 'Generative'; a top-level instance (or
--- a directly-applied top-level control/parser type) is 'Shared'.
+-- a 'Ref'. A block-local sub-instance is 'Generative'; a top-level instance is
+-- 'Shared'. Direct invocation of a type is not an apply target here: it is
+-- desugared upstream (in 'elabControl'/'elabParser') into a real per-site local
+-- instance, so by the time this runs the receiver always names an instance.
 resolveApply :: Ctx -> P4.Name -> Maybe (C.Ref, [Param])
 resolveApply ctx nm
   | Just ps <- Map.lookup nm (beApply (ctxBlock ctx))     = Just (C.mkGenerativeRef nm, ps)
   | Just ps <- Map.lookup nm (geApply (ctxEnv ctx))       = Just (C.mkSharedRef     nm, ps)
-  | Just ps <- Map.lookup nm (geDirectApply (ctxEnv ctx)) = Just (C.mkSharedRef     nm, ps)
   | otherwise                                             = Nothing
 
 -- | Resolve an extern-object / sub-control receiver name to a 'Ref' + its
@@ -517,6 +517,8 @@ data TypeError
   | CtorArgNotInstance P4.Name P4.Location        -- ^ §sec-target-instantiation: a block-typed constructor parameter requires an instance argument
   | CtorArgKindMismatch P4.Name P4.Location       -- ^ constructor argument's block kind disagrees with the parameter (parser-vs-control, value-vs-block)
   | CtorArgDirMismatch P4.Name P4.Location        -- ^ structural apply-signature direction disagreement on a parser/control constructor argument
+  | NotConstructable P4.Name P4.Location          -- ^ instantiation of a non-instantiable head: a control/parser TYPE prototype (no body) or a name with no constructor anywhere
+  | PacketRoleMismatch PacketRole ResolvedTy P4.Location  -- ^ a packet method was applied to the wrong-role packet (extract on packet_out / emit on packet_in) or a non-packet receiver
   deriving (Show)
 
 -- | Compile-time errors never merge (there is no symbolic branching at

@@ -24,12 +24,12 @@ import qualified Grisette.Unified as U
 import qualified Grisette as G
 import Grisette (con, freshString, mrgReturn, toSym, (.||))
 
-import Core (Expr, StatefulRef, mkStatefulRef, refScope, refName, schemaIdOf)
+import Core (Expr(..), ExprF(..), StatefulRef, mkStatefulRef, refScope, refName, schemaIdOf)
 import Core (CParam(..), renderFQN)
-import Runtime.Type (VType(..), ExprTy(..), ValType)
+import Foundation.Type (VType(..), ExprTy(..), ValType)
 import Runtime.Value (Value(..), Packet(..), EmittedPacket(..), OutCopy(..), PacketPath(..), PacketTail(..))
 import Runtime.Ops (someBVWidth)
-import Runtime.Stateful.Types (StatefulSchemaId, StatefulKind(..), statefulSchemaId)
+import Foundation.Stateful (StatefulSchemaId, StatefulKind(..), statefulSchemaId)
 import Runtime.Extern (counterAddById, counterIncrementById)
 import Runtime.Monad (get, put, askEvalContext, mrgModify')
 import Runtime.Env (EvalCStep, EvalI, interpError, rtPacket, rtArchState, rtOutputPacket, ecInputPort, scTarget)
@@ -38,12 +38,12 @@ import Runtime.Value.Conversion (vBitsToSymInteger)
 import Runtime.Packet (truncateEmitted)
 import Runtime.Fresh (freshDefinedValueFromType)
 import Runtime.Ops (toIdent)
-import Runtime.Checksum (checksumReplace)
+import Runtime.Checksum (checksumReplace, hashBitsByAlgo)
 import Elaborate (ArchElab(..), ResolvedExtern(..))
 import Elaborate.Stateful (elabCounterRawCount, elabRegisterFromArgs)
 import qualified Data.Map.Strict as Map
 import qualified Surface.Ast as P4
-import Eval (EvalArchExt(..), evalExpr)
+import Eval (EvalArchExt(..), evalExpr, assignLValue)
 import Arch.Model
   ( ArchDriver(..), StageNode(..), runStage
   , readBusField, setBusField, busFieldBV, seedDeparseBuffer, getEmitted
@@ -52,7 +52,7 @@ import Runtime.Context (currentStaticEnv)
 import Runtime.Target (asMetaSchema, tmArch, MetaBus(..))
 import Data.Proxy (Proxy)
 import Data.Data (Data)
-import qualified Arch.ArchState as AS
+import qualified Runtime.ArchState as AS
 
 -- | Uninhabited XDP extension: XDP's declared externs are wired in the XDP slice,
 -- but the switch driver itself does not need an architecture expression node.
@@ -166,8 +166,12 @@ instance EvalArchExt UbpfExt where
                   pure (rtOutputPacket cfg)
       put cfg { rtOutputPacket = Just (truncateEmitted @mode len32 ep) }
       mrgReturn VVoid
-    UbpfHash{} ->
-      interpError "uBPF hash: lookup3 tuple hashing is not yet implemented"
+    UbpfHash resultE algoE datE -> case algoE of
+      Expr _ (EEnum _ "lookup3" _) -> do
+        bits <- hashBitsByAlgo "lookup3" =<< evalExpr datE
+        assignLValue resultE (VBits (toSym True) bits)
+        mrgReturn VVoid
+      _ -> interpError "uBPF hash: algorithm must be HashAlgorithm.lookup3"
     UbpfCsumReplace2 c old new -> csumReplace 16 c old new
     UbpfCsumReplace4 c old new -> csumReplace 32 c old new
 

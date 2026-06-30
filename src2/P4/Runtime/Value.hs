@@ -55,8 +55,8 @@ import Grisette.Unified
 import qualified Grisette.Unified as U
 
 import Runtime.Object
-import Runtime.Stateful.Types
-import Runtime.Type
+import Foundation.Stateful
+import Foundation.Type
 
 --------------------------------------------------------------------------------
 -- Unified Value Type
@@ -115,12 +115,17 @@ data Value (mode :: EvalModeTag)
 data Handle
   = HObject   !ObjectId !BlockType              -- ^ extern/control/parser/package instance, typed
   | HStateful !StatefulSchemaId !StatefulKind   -- ^ register/counter/meter schema reference
+  | HPacket   !PacketRole                       -- ^ core.p4 packet_in / packet_out object, by role (one buffer per role)
   deriving (Eq, Show, Generic)
 
 -- | A runtime / Γ binding is a value OR a block-typed handle — handles are not
 -- values, so the scope binds this sum rather than stuffing handles into 'Value'.
 data Bound mode = BVal !(Value mode) | BHandle !Handle
   deriving (Generic)
+
+deriving via (Default Handle)        instance Mergeable Handle
+instance Mergeable (Bound 'C) where rootStrategy = NoStrategy
+deriving via (Default (Bound 'S))    instance Mergeable (Bound 'S)
 
 --------------------------------------------------------------------------------
 -- Header Type

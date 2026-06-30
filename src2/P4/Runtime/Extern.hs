@@ -46,11 +46,11 @@ import qualified Grisette.Unified as U
 import Runtime.Env
 import Runtime.Monad
 import Runtime.Ops
-import Runtime.Type
+import Foundation.Type
 import Runtime.Value
 import Runtime.Value.Conversion
 import Runtime.Stateful
-import Runtime.Stateful.Types
+import Foundation.Stateful
 import Runtime.Stateful.Instance (ExternInstance(..), CellShape(..), eiStaticSize)
 import Runtime.Stateful.Lane (StatefulObject(..))
 import Runtime.Context (qualifySymbolName, currentStaticEnv)
@@ -176,12 +176,125 @@ incrementValueConcrete packetBytes = \case
 -- meter's color and bucket state cannot be produced faithfully. Rather than
 -- fabricate an arbitrary color (an unsound silent over-approximation that also
 -- left 'execute' and 'direct_meter.read' returning independent colors), the
--- meter operations fail loud until a real meter model lands.
+-- | Colour-blind indexed @meter.execute@: classify this packet against the
+-- meter's configured rates, update the cell, and return the result colour as a
+-- 'MeterColor' ordinal (0 = Green, 1 = Yellow, 2 = Red). The on-the-wire code is
+-- resolved from the ordinal at the call site, which holds the result type.
 meterExecuteById :: forall mode. EvalConfig mode
-                 => String -> StatefulSchemaId -> Value mode -> Int
-                 -> EvalI mode (Value mode)
-meterExecuteById meterName _schemaId _idxVal _colorWidth =
-  interpError $ "meterExecuteById: meters are not yet modeled: " ++ meterName
+                 => StatefulSchemaId -> Value mode -> EvalI mode (GetInteger mode)
+meterExecuteById sid idxVal = meterIndexed @mode sid idxVal Green
+
+-- | The shared indexed-meter step. An unconfigured meter returns Green and
+-- leaves the cell untouched (the controller has installed no rates); a
+-- configured meter reads its bucket cell, refills against elapsed time, marks
+-- the packet, and writes the updated buckets and colour back.
+meterIndexed :: forall mode. EvalConfig mode
+             => StatefulSchemaId -> Value mode -> MeterColor -> EvalI mode (GetInteger mode)
+meterIndexed sid idxVal preColor = do
+  ei    <- lookupStatefulSchema @mode sid
+  mmode <- case eiShape ei of
+             MeterCell _ m -> mrgReturn m
+             other         -> interpError ("meter execute: not a meter instance: " ++ show sid
+                                           ++ " (shape=" ++ show other ++ ")")
+  mconf <- lookupMeterConfig sid
+  case mconf of
+    Nothing                   -> mrgReturn (toSym (toInteger (fromEnum Green)))
+    Just (MeterConfig params) -> do
+      let seed = eiName ei
+      now    <- ecTime <$> askEvalContext @mode
+      demand <- meterDemand @mode mmode
+      cell   <- registerReadById @mode Nothing seed sid idxVal
+      (tc, tx, lastT, _col) <- meterCellFields @mode cell
+      let (ord, tc', tx', last') = meterStepCell @mode params preColor now demand (tc, tx, lastT)
+          cell' = VStruct [ ("tc",    VInteger (toSym True) tc')
+                          , ("tp",    VInteger (toSym True) tx')
+                          , ("last",  VInteger (toSym True) last')
+                          , ("color", VInteger (toSym True) ord) ]
+      registerWriteById @mode Nothing seed sid idxVal cell'
+      mrgReturn ord
+
+-- | The per-packet demand a meter charges: one unit per packet, or the packet's
+-- byte length (adjusted by the target's 'CounterBasis', as for byte counters)
+-- when the meter measures bytes.
+meterDemand :: forall mode. EvalConfig mode => MeterMode -> EvalI mode (GetInteger mode)
+meterDemand = \case
+  MeterPackets -> mrgReturn (toSym (1 :: Integer))
+  MeterBytes   -> do
+    pb    <- withMode @mode (packetByteLengthConcrete <$> get) (packetByteLengthSymbolic <$> get)
+    basis <- sbCounterBasis . idStateful . tmImpl . scTarget <$> currentStaticEnv @mode
+    applyCounterBasis @mode basis pb
+
+-- | Shred a meter bucket cell into its (committed tokens, second-bucket tokens,
+-- last-refill instant) fields. A shape mismatch is an invariant violation
+-- ('meterCellType' built the cell), so fail loud.
+meterCellFields :: forall mode. EvalConfig mode
+                => Value mode -> EvalI mode (GetInteger mode, GetInteger mode, GetInteger mode, GetInteger mode)
+meterCellFields = \case
+  VStruct [ ("tc", VInteger _ tc), ("tp", VInteger _ tp)
+          , ("last", VInteger _ l), ("color", VInteger _ c) ] -> mrgReturn (tc, tp, l, c)
+  other -> interpError ("meter execute: meter cell shape does not match $meter_bucket"
+                       ++ seq other "")
+
+-- | One marker step over the bucket integers, dispatched on the configured
+-- algorithm. @last = 0@ is the never-refilled sentinel: the first configured
+-- execute sees full buckets. Returns @(colour ordinal, tc', second', now)@.
+meterStepCell :: forall mode. EvalConfig mode
+              => MeterParams mode -> MeterColor -> GetInteger mode -> GetInteger mode
+              -> (GetInteger mode, GetInteger mode, GetInteger mode)
+              -> (GetInteger mode, GetInteger mode, GetInteger mode, GetInteger mode)
+meterStepCell params preColor now demand (tc, tx, lastT) =
+  let i n            = toSym (n :: Integer) :: GetInteger mode
+      firstTime      = lastT .== i 0
+      elapsed        = now - lastT
+      -- A bucket refills at its rate up to its cap; an unrefilled meter starts full.
+      refill cap rate cur =
+        mrgIf @mode firstTime cap
+          (let x = cur + rate * elapsed in mrgIf @mode (x U..>= cap) cap x)
+  in case params of
+       TrTCMParams cir cbs pir pbs ->                          -- RFC 2698
+         let tc' = refill cbs cir tc
+             tp' = refill pbs pir tx
+             (ord, tcF, tpF) = classifyTrTCM @mode preColor demand (tc', tp')
+         in (ord, tcF, tpF, now)
+       SrTCMParams cir cbs ebs ->                              -- RFC 2697
+         let add      = cir * elapsed
+             filled   = tc + add
+             overflow = mrgIf @mode (filled U..>= cbs) (filled - cbs) (i 0)
+             tc'      = mrgIf @mode firstTime cbs (mrgIf @mode (filled U..>= cbs) cbs filled)
+             teFilled = tx + overflow
+             te'      = mrgIf @mode firstTime ebs (mrgIf @mode (teFilled U..>= ebs) ebs teFilled)
+             (ord, tcF, teF) = classifySrTCM @mode preColor demand (tc', te')
+         in (ord, tcF, teF, now)
+
+-- | RFC 2698 two-rate marker. The peak bucket gates Red; the committed bucket
+-- gates Green; a packet that already entered as Yellow cannot become Green, and
+-- one that entered Red stays Red. Returns @(ordinal, tc'', tp'')@.
+classifyTrTCM :: forall mode. EvalConfig mode
+              => MeterColor -> GetInteger mode -> (GetInteger mode, GetInteger mode)
+              -> (GetInteger mode, GetInteger mode, GetInteger mode)
+classifyTrTCM preColor b (tc, tp) =
+  let i n      = toSym (n :: Integer) :: GetInteger mode
+      isRed    = (if preColor == Red    then toSym True else toSym False) .|| (tp U..< b)
+      isYellow = symNot isRed .&& ((if preColor >= Yellow then toSym True else toSym False) .|| (tc U..< b))
+      tpF      = mrgIf @mode isRed tp (tp - b)
+      tcF      = mrgIf @mode (isRed .|| isYellow) tc (tc - b)
+      ord      = mrgIf @mode isRed (i 2) (mrgIf @mode isYellow (i 1) (i 0))
+  in (ord, tcF, tpF)
+
+-- | RFC 2697 single-rate marker. Green needs the committed bucket; Yellow needs
+-- the excess bucket; colour-aware downgrades only (a Red-marked packet cannot
+-- regain colour). Returns @(ordinal, tc'', te'')@.
+classifySrTCM :: forall mode. EvalConfig mode
+              => MeterColor -> GetInteger mode -> (GetInteger mode, GetInteger mode)
+              -> (GetInteger mode, GetInteger mode, GetInteger mode)
+classifySrTCM preColor b (tc, te) =
+  let i n       = toSym (n :: Integer) :: GetInteger mode
+      canGreen  = (if preColor == Green  then toSym True else toSym False) .&& (tc U..>= b)
+      canYellow = symNot canGreen .&& (if preColor <= Yellow then toSym True else toSym False) .&& (te U..>= b)
+      tcF       = mrgIf @mode canGreen  (tc - b) tc
+      teF       = mrgIf @mode canYellow (te - b) te
+      ord       = mrgIf @mode canGreen (i 0) (mrgIf @mode canYellow (i 1) (i 2))
+  in (ord, tcF, teF)
 
 directMeterRead :: forall mode. EvalConfig mode
                 => String -> Int -> EvalI mode (Value mode)

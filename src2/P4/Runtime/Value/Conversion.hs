@@ -46,7 +46,7 @@ import Runtime.Env (EvalConfig, EvalI, interpError)
 import Runtime.Fresh ()
 import Runtime.Monad
 import Runtime.Ops (mkConWordN, mkSymWordN, someBVWidth)
-import Runtime.Type
+import Foundation.Type
 import Runtime.Value
 
 import Surface.Ast ()
@@ -150,8 +150,19 @@ toBoolCondition val = case val of
     valueType VVoid = "VVoid"
     valueType _ = "other"
 
-someBVEqInt :: forall mode. EvalModeFull mode => GetSomeWordN mode -> GetInteger mode -> GetBool mode
-someBVEqInt sbv i = someBVToInteger @mode sbv U..== i
+-- | Equality of a bit-vector against a constant, decided in the bit-vector
+-- domain: the constant is materialised at the operand's own width and compared
+-- with a native bit-vector @==@ (no widening to 'Integer', so the lowered SMV
+-- stays in the bit-vector fragment — BTOR2-representable). A constant that does
+-- not fit the width can never equal a value of that width, so it folds to
+-- 'False' (this preserves the semantics the old Integer comparison gave for
+-- free).
+someBVEqInt :: forall mode. EvalModeFull mode => GetSomeWordN mode -> Integer -> GetBool mode
+someBVEqInt sbv i =
+  let w = someBVWidth sbv
+  in if i < 0 || i >= shiftL (1 :: Integer) w
+       then toSym False
+       else sbv U..== withMode @mode (mkConWordN w i) (mkSymWordN w i)
 
 someBVToInteger :: forall mode. EvalModeFull mode => GetSomeWordN mode -> GetInteger mode
 someBVToInteger sbv = withMode @mode

@@ -39,6 +39,7 @@ module Runtime.Target
   , SaturatingSupport(..)
   , ShiftOORPolicy(..)
   , EntryTieBreak(..)
+  , EntryAnnPriority(..)
   , MeterAlgo(..)
   , RegisterAtomicity(..)
   , CounterBasis(..)
@@ -61,12 +62,16 @@ module Runtime.Target
   , archOfTarget
   , architectureOf
   , targetFor
+    -- * Rung selection (caller-driven realization level)
+  , Rung(..)
+  , RungChoice(..)
+  , rungOf
   ) where
 
 import Data.Text (Text)
 
-import Core (MatchKind(..))
-import Runtime.Type (VType(..), ValType)
+import Foundation.Ref (MatchKind(..))
+import Foundation.Type (VType(..), ValType)
 import qualified Surface.Ast as P4
 
 --------------------------------------------------------------------------------
@@ -113,6 +118,10 @@ data ArchSpec = ArchSpec
   , asDrop       :: DropModel
   , asCpuPort    :: Maybe Integer
   , asMetaSchema :: [MetaBus]
+  , asPortMetadataSize :: Maybe Int
+    -- ^ phase-0 / port-metadata region width in BITS, prepended to the wire ahead
+    -- of the packet and read by @port_metadata_unpack@ / @advance@. 'Just' only for
+    -- arches that prepend it (TNA = 64, T2NA = 192); 'Nothing' otherwise.
   }
 
 -- | The implementation-defined boundary the language spec hands to the device
@@ -125,6 +134,9 @@ data ImplDefined = ImplDefined
   , idRegisterInit :: Maybe RegisterInitPolicy
   , idDirectCtr    :: DirectCounterSite
   , idTieBreak     :: EntryTieBreak
+  , idEntryAnnPriority :: EntryAnnPriority
+    -- ^ whether the BMv2 @\@priority(N)@ entry annotation is honored as an
+    -- entry's effective priority (bmv2-JSON family only).
   , idExtern       :: TargetExterns
     -- ^ realization choices for non-stateful externs (hash/random/checksum).
   , idStateful     :: StatefulBehavior
@@ -202,6 +214,12 @@ data ShiftOORPolicy    = ShiftByAmount | ShiftRejected
   deriving (Eq, Show)
 data EntryTieBreak     = LowestIndexWins | TieNondet
   deriving (Eq, Show)
+-- | Whether the device honors the BMv2 @\@priority(N)@ entry annotation. It is
+-- not P4-16/P4Runtime: only the bmv2-JSON backend family (v1model/PSA/PNA bmv2,
+-- via the shared @ControlConverter@) consumes it on source-declared entries;
+-- the spec target, P4Runtime, DPDK, and the eBPF family ignore it.
+data EntryAnnPriority  = HonorEntryAnnPriority | IgnoreEntryAnnPriority
+  deriving (Eq, Show)
 data MeterAlgo         = SrTCM | TrTCM
   deriving (Eq, Show)
 data RegisterAtomicity = AtomicRMW | NonAtomicRMW
@@ -249,6 +267,7 @@ data MetaField = MetaField
 data FieldFill
   = FromPort                 -- ^ the intrinsic ingress/egress port, bit-cast to width
   | FromInput                -- ^ a provided environmental input, else the missing-input policy
+  | FromClock                -- ^ the per-packet clock instant ('EvalContext.ecTime'), bit-cast to width
   | Derived DerivedQuantity  -- ^ computed from the packet/state
   | FreshSymbolic            -- ^ always fresh-defined-symbolic (queue/timing garbage)
   | InitConst ConstFill      -- ^ an architecture-mandated initial literal (e.g. PSA @drop // true@)
@@ -290,6 +309,28 @@ architectureOf :: P4.TargetChoice -> P4.Architecture
 architectureOf (P4.SpecOf a)   = a
 architectureOf (P4.Concrete t) = archOfTarget t
 
+-- | The realization rung — the level of the implementation-defined lattice a run
+-- executes at. Totally ordered (@Ord@ IS the ⊏ order): a higher rung is a more
+-- pinned-down (less abstract) realization. 'Language' is the @topImpl@ root (every
+-- knob most-uninterpreted), 'Architecture' is @abstractFor arch@, 'Device' is
+-- @implFor (Concrete dev)@.
+data Rung = Language | Architecture | Device
+  deriving (Eq, Ord, Show)
+
+-- | What the CALLER supplies to select a rung — execution intent, deliberately
+-- arch-agnostic (the program's @\$arch@ is a separate, parsed fact). Combined with
+-- the parsed architecture by @resolveRung@ (in "Driver") into a 'P4.TargetChoice'.
+data RungChoice
+  = AtLanguage        -- ^ the 'Language' rung: abstract every impl-defined knob.
+  | AtArchitecture    -- ^ the 'Architecture' rung: @SpecOf@ the program's @\$arch@.
+  | AtDevice P4.Target -- ^ the 'Device' rung: a concrete device (validated vs the arch).
+  deriving (Eq, Show)
+
+rungOf :: RungChoice -> Rung
+rungOf AtLanguage     = Language
+rungOf AtArchitecture = Architecture
+rungOf (AtDevice _)   = Device
+
 -- | Select the full device description for a target choice. The architecture is
 -- recovered from the choice; 'tmArch' is fixed by it, 'tmImpl' is resolved
 -- through the abstract/concrete lattice.
@@ -304,17 +345,17 @@ targetFor c = TargetModel
 -- intrinsic-metadata schema).
 archSpec :: P4.Architecture -> ArchSpec
 archSpec arch = case arch of
-  P4.Core    -> ArchSpec (profile coreMatchKinds) NoArchitectureDrop Nothing           emptyMeta
-  P4.V1Model -> ArchSpec (profile v1MatchKinds)  (DropEgressValue 511) Nothing           v1MetaSchema
+  P4.Core    -> ArchSpec (profile coreMatchKinds) NoArchitectureDrop Nothing           emptyMeta Nothing
+  P4.V1Model -> ArchSpec (profile v1MatchKinds)  (DropEgressValue 511) Nothing           v1MetaSchema Nothing
   P4.PSA     -> ArchSpec ((profile psaMatchKinds) { tpHashAlgos = psaHashAlgos })
-                         (DropMetaFlag psaDropDefault) (Just 0xfffffffd) psaMetaSchema
+                         (DropMetaFlag psaDropDefault) (Just 0xfffffffd) psaMetaSchema Nothing
   P4.PNA     -> ArchSpec ((profile pnaMatchKinds) { tpHashAlgos = psaHashAlgos })
-                         DropByForwardingFn (Just 0xfffffffd) pnaMetaSchema
-  P4.TNA     -> ArchSpec (profile tnaMatchKinds) tnaDrop Nothing tnaMetaSchema
-  P4.T2NA    -> ArchSpec (profile tnaMatchKinds) tnaDrop Nothing tnaMetaSchema
-  P4.EBPF    -> ArchSpec (profile bpfMatchKinds) (DropMetaFlag False)  Nothing           emptyMeta
-  P4.UBPF    -> ArchSpec (profile bpfMatchKinds) (DropMetaFlag False)  Nothing           ubpfMetaSchema
-  P4.XDP     -> ArchSpec (profile bpfMatchKinds) (DropMetaFlag False)  Nothing           xdpMetaSchema
+                         DropByForwardingFn (Just 0xfffffffd) pnaMetaSchema Nothing
+  P4.TNA     -> ArchSpec (profile tnaMatchKinds) tnaDrop Nothing tnaMetaSchema (Just 64)
+  P4.T2NA    -> ArchSpec (profile tnaMatchKinds) tnaDrop Nothing tnaMetaSchema (Just 192)
+  P4.EBPF    -> ArchSpec (profile bpfMatchKinds) (DropMetaFlag False)  Nothing           emptyMeta Nothing
+  P4.UBPF    -> ArchSpec (profile bpfMatchKinds) (DropMetaFlag False)  Nothing           ubpfMetaSchema Nothing
+  P4.XDP     -> ArchSpec (profile bpfMatchKinds) (DropMetaFlag False)  Nothing           xdpMetaSchema Nothing
   where
     profile mks = TargetProfile
       { tpSaturating   = SatSupported
@@ -353,7 +394,7 @@ v1MetaSchema =
       , MetaField "deq_timedelta"            (TBits 32) FreshSymbolic               Nothing
       , MetaField "deq_qdepth"               (TBits 19) FreshSymbolic               Nothing
       , MetaField "mcast_grp"                (TBits 16) LeaveUndefined              Nothing
-      , MetaField "ingress_global_timestamp" (TBits 48) FromInput                   Nothing
+      , MetaField "ingress_global_timestamp" (TBits 48) FromClock                   Nothing
       , MetaField "egress_global_timestamp"  (TBits 48) FreshSymbolic               Nothing
       , MetaField "egress_rid"               (TBits 16) LeaveUndefined              Nothing
       , MetaField "checksum_error"           (TBits 1)  LeaveUndefined              Nothing
@@ -448,7 +489,7 @@ pnaMetaSchema =
       ]
   , MetaBus "pna_main_input_metadata_t"
       [ MetaField "recirculated"     TBool      (InitConst (FillBool False)) Nothing
-      , MetaField "timestamp"        (TBits 64) FreshSymbolic                Nothing
+      , MetaField "timestamp"        (TBits 64) FromClock                    Nothing
       , MetaField "parser_error"     TError     LeaveUndefined               Nothing
       , MetaField "class_of_service" (TBits 8)  FromInput                    Nothing
       , MetaField "input_port"       (TBits 32) FromPort                     Nothing
@@ -481,13 +522,23 @@ tnaMetaSchema =
       , MetaField "global_ver"    (TBits 32) FreshSymbolic Nothing
       ]
   , MetaBus "ingress_intrinsic_metadata_for_tm_t"
-      [ MetaField "bypass_egress"         (TBits 1)  (InitConst (FillInt 0)) Nothing
+      [ MetaField "ucast_egress_port"     (TBits 9)  (InitConst (FillInt 0)) Nothing
+      , MetaField "bypass_egress"         (TBits 1)  (InitConst (FillInt 0)) Nothing
       , MetaField "deflect_on_drop"       (TBits 1)  (InitConst (FillInt 0)) Nothing
+      , MetaField "ingress_cos"           (TBits 3)  (InitConst (FillInt 0)) Nothing
+      , MetaField "qid"                   (TBits 5)  (InitConst (FillInt 0)) Nothing
+      , MetaField "icos_for_copy_to_cpu"  (TBits 3)  (InitConst (FillInt 0)) Nothing
       , MetaField "copy_to_cpu"           (TBits 1)  (InitConst (FillInt 0)) Nothing
+      , MetaField "packet_color"          (TBits 2)  (InitConst (FillInt 0)) Nothing
       , MetaField "disable_ucast_cutthru" (TBits 1)  (InitConst (FillInt 0)) Nothing
       , MetaField "enable_mcast_cutthru"  (TBits 1)  (InitConst (FillInt 0)) Nothing
       , MetaField "mcast_grp_a"           (TBits 16) (InitConst (FillInt 0)) Nothing
       , MetaField "mcast_grp_b"           (TBits 16) (InitConst (FillInt 0)) Nothing
+      , MetaField "level1_mcast_hash"     (TBits 13) (InitConst (FillInt 0)) Nothing
+      , MetaField "level2_mcast_hash"     (TBits 13) (InitConst (FillInt 0)) Nothing
+      , MetaField "level1_exclusion_id"   (TBits 16) (InitConst (FillInt 0)) Nothing
+      , MetaField "level2_exclusion_id"   (TBits 9)  (InitConst (FillInt 0)) Nothing
+      , MetaField "rid"                   (TBits 16) (InitConst (FillInt 0)) Nothing
       ]
   , MetaBus "ingress_intrinsic_metadata_for_deparser_t"
       [ MetaField "drop_ctl"      (TBits 3) (InitConst (FillInt 0)) Nothing
@@ -563,6 +614,7 @@ topImpl = ImplDefined
   , idRegisterInit = Just UndefinedInit
   , idDirectCtr    = AtCount
   , idTieBreak     = TieNondet
+  , idEntryAnnPriority = IgnoreEntryAnnPriority
   , idExtern       = TargetExterns RandomUnspecified
   , idStateful     = StatefulBehavior SrTCM (CounterBasis False 0) NonAtomicRMW
   , idReplication  = ReplicationLimits Nothing Nothing InstanceFromConfig False
@@ -604,8 +656,16 @@ implFor (P4.Concrete t) = (abstractFor (archOfTarget t))
   , idRegisterInit = registerInit t
   , idDirectCtr    = directCtr t
   , idTieBreak     = LowestIndexWins   -- every modeled device resolves ties by install order
+  , idEntryAnnPriority = annPrioPolicy t
   }
   where
+    -- The bmv2-JSON backend family (v1model/PSA/PNA bmv2) consumes @\@priority@ on
+    -- source-declared entries via the shared @ControlConverter@; DPDK is a
+    -- distinct backend and the eBPF family does not.
+    annPrioPolicy P4.Bmv2    = HonorEntryAnnPriority
+    annPrioPolicy P4.PsaBmv2 = HonorEntryAnnPriority
+    annPrioPolicy P4.PnaBmv2 = HonorEntryAnnPriority
+    annPrioPolicy _          = IgnoreEntryAnnPriority
     -- bmv2/eBPF/DPDK/p4tc zero-init their storage, so an undefined read is a
     -- deterministic zero. (Tofino, which leaves garbage, is not a concrete device
     -- here — it is modeled at the abstract-target level where the verdict is
