@@ -165,8 +165,10 @@ library p4-verify
   visibility:       private
   hs-source-dirs:   src2/P4Verify
   exposed-modules:
+    -- core verification IR (well-sorted term GADT; the unified Model substrate)
+      Verify.Core.Term
     -- verification (k-induction model-checking harness + LTL pipeline foundation)
-      Verify.KInduction
+    , Verify.KInduction
     , Verify.Temporal.Logic
     , Verify.Buchi
     , Verify.Solver
@@ -420,6 +422,7 @@ test-suite verify-tests
   import:           base
   type:             exitcode-stdio-1.0
   main-is:          Main.hs
+  other-modules:    CoreTermTests
   hs-source-dirs:   test/verify
   build-depends:    p4:p4-core
                   , p4:p4-verify
