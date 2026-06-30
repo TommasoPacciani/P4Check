@@ -1,0 +1,4 @@
+// Generated one-property split of ../ecmp_hash_forwarding.p4ltl.
+// Source property: stable_flow_f0_hash_path0_selects_path0.
+
+//#LTLProperty: []((AP(meta.flow_f0 == 1) && AP(meta.hash_path0 == 1) && !(AP(meta.route_change == 1))) ==> AP(meta.path0 == 1))

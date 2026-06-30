@@ -1,0 +1,7 @@
+# Both latches are independently monotone, so their conjunction is monotone too.
+# Sound verdict: Proved. Probes the temporal engine over a PAIR of register arrays.
+program: twolatch.p4
+inline:  G(((meta.s1 == 1 @ MyIngress.end) && (meta.s2 == 1 @ MyIngress.end)) -> X((meta.s1 == 1 @ MyIngress.end) && (meta.s2 == 1 @ MyIngress.end)))
+model:   ByActions/Fixed
+k:       8
+expect:  Proved

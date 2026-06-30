@@ -1,0 +1,4 @@
+# TNA two-pass rewrite: dst MAC low 9 bits = 0x003 ⇒ forward to port 3.
+# Ingress overwrites dst -> aa..aa; egress overwrites src -> bb..bb.
+packet 0 0000000000030000000000010800
+expect 3 aaaaaaaaaaaabbbbbbbbbbbb0800

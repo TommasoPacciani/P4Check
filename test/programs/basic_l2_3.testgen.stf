@@ -1,0 +1,44 @@
+# p4testgen seed: none
+# Date generated: 2026-04-15-11:48:37.383
+# Current node coverage: 0
+# Traces
+# [P4Testgen MethodCall]: *.copy_in("ParserImpl");
+# [Parser] ParserImpl
+# [State] start
+# [MethodCall]: packet.extract<ethernet_t>(hdr.ethernet);
+# [ExtractSuccess] hdr.ethernet@0 | Condition: |*packetLen_bits(bit<32>)| >= 112; | Extract Size: 112 -> hdr.ethernet.dstAddr = 0x0000_0000_0000 | hdr.ethernet.srcAddr = 0x0000_0000_0000 | hdr.ethernet.etherType = 0x0000
+# [State] accept
+# [P4Testgen MethodCall]: *.copy_out("ParserImpl");
+# [P4Testgen MethodCall]: *.copy_in("VerifyChecksumImpl");
+# [Control VerifyChecksumImpl start]
+# [P4Testgen MethodCall]: *.copy_out("VerifyChecksumImpl");
+# [P4Testgen MethodCall]: *.copy_in("IngressImpl");
+# [Control IngressImpl start]
+# [MethodCall]: forwarding_0/forwarding.apply();
+# [Table Branch: IngressImpl.forwarding Choosing default action: rewrite_and_forward;]
+# [MethodCall]: rewrite_and_forward(1, 2);
+# [AssignmentStatement]: hdr.ethernet.dstAddr = newDst;| Computed: hdr.ethernet.dstAddr = 1;
+# [AssignmentStatement]: standard_metadata.egress_spec = port;| Computed: standard_metadata.egress_spec = 2;
+# [P4Testgen MethodCall]: *.copy_out("IngressImpl");
+# [P4Testgen AssignmentStatement]: *standard_metadata.egress_port = 2;
+# [P4Testgen If Statement]: Condition: 0 != 0; Result: false
+# [P4Testgen MethodCall]: *.copy_in("EgressImpl");
+# [Control EgressImpl start]
+# [P4Testgen MethodCall]: *.copy_out("EgressImpl");
+# [P4Testgen MethodCall]: *.copy_in("ComputeChecksumImpl");
+# [Control ComputeChecksumImpl start]
+# [P4Testgen MethodCall]: *.copy_out("ComputeChecksumImpl");
+# [P4Testgen MethodCall]: *.copy_in("DeparserImpl");
+# [Control DeparserImpl start]
+# [MethodCall]: packet.emit<ethernet_t>(hdr.ethernet);
+# [Emit]: {$headerValid:true;;    dstAddr:1;  srcAddr:0;  etherType:0;  }
+# [P4Testgen MethodCall]: *.copy_out("DeparserImpl");
+# [P4Testgen MethodCall]: *.prepend_emit_buffer();
+# [Prepending the emit buffer to the program packet]
+# [P4Testgen If Statement]: Condition: 511 == 2; Result: false
+# [P4Testgen MethodCall]: *.invoke_traffic_manager();
+
+
+packet 0 000000000000000000000000000000000000000000
+expect 2 000000000001000000000000000000000000000000$
+

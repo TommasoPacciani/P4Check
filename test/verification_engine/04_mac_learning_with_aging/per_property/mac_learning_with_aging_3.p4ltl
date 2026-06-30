@@ -1,0 +1,7 @@
+// Generated one-property split of ../mac_learning_with_aging.p4ltl.
+// Source property: expired_entries_are_not_live.
+
+//#register_write entry_live_reg 0 0
+//#register_write idle_age_reg 0 0
+
+//#LTLProperty: [](AP(meta.entry_expired == 1) ==> AP(meta.mac_entry_live == 0))

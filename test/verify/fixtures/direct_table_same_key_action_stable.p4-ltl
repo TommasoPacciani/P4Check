@@ -1,0 +1,1 @@
+forall k : bit<48>. G(((hdr.ethernet.srcAddr == k @ MyIngress.begin) && hit@choose_a) -> X((hdr.ethernet.srcAddr == k @ MyIngress.begin) -> hit@choose_a))

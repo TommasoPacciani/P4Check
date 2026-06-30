@@ -1,0 +1,6 @@
+// Generated one-property split of ../register_packet_cache.p4ltl.
+// Source property: insert_event_installs_entry.
+
+//#register_write cache_valid_reg 0 0
+
+//#LTLProperty: [](AP(meta.cache_insert == 1) ==> X(AP(meta.cache_entry_present == 1)))

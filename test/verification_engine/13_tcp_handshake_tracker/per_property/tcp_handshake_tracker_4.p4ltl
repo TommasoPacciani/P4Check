@@ -1,0 +1,6 @@
+// Generated one-property split of ../tcp_handshake_tracker.p4ltl.
+// Source property: data_before_established_drops.
+
+//#register_write handshake_state_reg 0 0
+
+//#LTLProperty: []((AP(meta.data_packet == 1) && !(AP(meta.state_established == 1))) ==> AP(meta.drop == 1))

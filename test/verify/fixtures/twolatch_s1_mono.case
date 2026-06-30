@@ -1,0 +1,7 @@
+# Latch 1 is a monotone OR over a register no action touches: once set it stays
+# set, for every controller. Sound verdict: Proved.
+program: twolatch.p4
+inline:  G((meta.s1 == 1 @ MyIngress.end) -> X(meta.s1 == 1 @ MyIngress.end))
+model:   ByActions/Fixed
+k:       8
+expect:  Proved

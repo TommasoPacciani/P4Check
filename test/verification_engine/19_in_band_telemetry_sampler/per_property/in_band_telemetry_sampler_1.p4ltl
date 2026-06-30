@@ -1,0 +1,4 @@
+// Generated one-property split of ../in_band_telemetry_sampler.p4ltl.
+// Source property: sampled_packet_eventually_reports.
+
+//#LTLProperty: [](AP(meta.sampled_packet == 1) ==> <>(AP(meta.timestamp_written == 1) && AP(meta.digest_emitted == 1)))

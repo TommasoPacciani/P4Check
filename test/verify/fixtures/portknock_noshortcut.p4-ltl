@@ -1,0 +1,1 @@
+G((meta.cur_state == 0 @ MyIngress.end) -> X(meta.cur_state != 3 @ MyIngress.end))

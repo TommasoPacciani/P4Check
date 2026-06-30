@@ -1,0 +1,8 @@
+# for-in 0..9 with `continue` skipping even i: sum of odd values 1+3+5+7+9 = 25 = 0x19.
+# Result is independent of the input n field.
+
+packet 0 0000000000
+expect 0 0000000019
+
+packet 0 ff00000000
+expect 0 ff00000019

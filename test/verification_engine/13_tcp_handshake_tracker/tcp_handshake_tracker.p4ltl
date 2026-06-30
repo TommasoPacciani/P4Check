@@ -1,0 +1,5 @@
+// P4LTL translation of tcp_handshake_tracker.tl.
+// Source properties: syn_from_client_advances_to_syn_sent, synack_from_server_advances_to_synack_seen, ack_from_client_establishes_connection, data_before_established_drops, data_after_established_allows.
+
+//#register_write handshake_state_reg 0 0
+//#LTLProperty: ([](AP(meta.syn_from_client == 1) ==> X(AP(meta.state_syn_sent == 1))) && []((AP(meta.state_syn_sent == 1) && AP(meta.synack_from_server == 1)) ==> X(AP(meta.state_synack_seen == 1))) && []((AP(meta.state_synack_seen == 1) && AP(meta.ack_from_client == 1)) ==> X(AP(meta.state_established == 1))) && []((AP(meta.data_packet == 1) && !(AP(meta.state_established == 1))) ==> AP(meta.drop == 1)) && []((AP(meta.data_packet == 1) && AP(meta.state_established == 1)) ==> AP(meta.allow == 1)))

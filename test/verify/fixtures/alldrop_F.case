@@ -1,0 +1,7 @@
+# drop holds at step 0 (and every step), so eventually-drop is trivially true.
+# Sound verdict: Proved. LIVENESS-PROVE probe: does the engine handle F at all?
+program: alldrop.p4
+inline:  F(drop)
+model:   ByActions/Fixed
+k:       2
+expect:  Proved

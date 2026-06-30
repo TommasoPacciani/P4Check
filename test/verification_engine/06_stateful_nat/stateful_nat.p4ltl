@@ -1,0 +1,12 @@
+// P4LTL translation of stateful_nat.tl.
+// Source properties: private_to_public_eventually_allocates, allocated_private_flow_eventually_translates_source, public_reply_hit_eventually_translates_destination, public_reply_miss_drops, allocated_mapping_has_no_conflict.
+
+//#register_write slot_valid_reg 0 0
+//#register_write slot_valid_reg 1 0
+//#register_write internal_addr_reg 0 0
+//#register_write internal_addr_reg 1 0
+//#register_write internal_port_reg 0 0
+//#register_write internal_port_reg 1 0
+//#register_write public_port_reg 0 0
+//#register_write public_port_reg 1 0
+//#LTLProperty: ([](AP(meta.private_to_public == 1) ==> <>(AP(meta.mapping_allocated == 1))) && []((AP(meta.private_to_public == 1) && AP(meta.mapping_allocated == 1)) ==> <>(AP(meta.translated_src == 1))) && []((AP(meta.public_reply == 1) && AP(meta.reverse_mapping_hit == 1)) ==> <>(AP(meta.translated_dst == 1))) && []((AP(meta.public_reply == 1) && AP(meta.reverse_mapping_hit != 1)) ==> AP(meta.drop == 1)) && [](AP(meta.mapping_allocated == 1) ==> AP(meta.mapping_conflict != 1)))

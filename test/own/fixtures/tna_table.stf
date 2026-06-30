@@ -1,0 +1,8 @@
+# TNA control-plane table forwarding.
+# Install one entry: dst MAC ..02 ⇒ set_port(2).
+add fwd hdr.ethernet.dst_addr:0x000000000002 set_port(port:0x002)
+# Hit: dst ..02 forwarded to port 2.
+packet 0 0000000000020000000000010800
+expect 2 0000000000020000000000010800
+# Miss: dst ..09 has no entry ⇒ default_action do_drop ⇒ no output.
+packet 0 0000000000090000000000010800

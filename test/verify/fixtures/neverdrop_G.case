@@ -1,0 +1,6 @@
+# Every packet egresses on port 1, never dropped. Sound verdict: Proved.
+program: neverdrop.p4
+inline:  G(!drop)
+model:   ByActions/Fixed
+k:       1
+expect:  Proved

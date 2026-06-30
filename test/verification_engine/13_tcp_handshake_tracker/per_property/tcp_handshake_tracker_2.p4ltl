@@ -1,0 +1,6 @@
+// Generated one-property split of ../tcp_handshake_tracker.p4ltl.
+// Source property: synack_from_server_advances_to_synack_seen.
+
+//#register_write handshake_state_reg 0 0
+
+//#LTLProperty: []((AP(meta.state_syn_sent == 1) && AP(meta.synack_from_server == 1)) ==> X(AP(meta.state_synack_seen == 1)))

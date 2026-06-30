@@ -1,0 +1,6 @@
+// Generated one-property split of ../duplicate_packet_suppressor.p4ltl.
+// Source property: first_seq0_eventually_allowed_and_recorded.
+
+//#register_write seq0_seen_reg 0 0
+
+//#LTLProperty: []((AP(meta.seq0_packet == 1) && !(AP(meta.seq0_seen == 1))) ==> <>(AP(meta.allow == 1) && AP(meta.record_seq0 == 1)))

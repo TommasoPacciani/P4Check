@@ -1,0 +1,7 @@
+# "Once 1, stays 1" is false on a period-2 toggle: 1 flips to 0 next step. Sound
+# verdict: Refuted, and a concrete counterexample must witness the 1->0 flip.
+program: toggle.p4
+inline:  G((meta.tg == 1 @ MyIngress.end) -> X(meta.tg == 1 @ MyIngress.end))
+model:   ByActions/Fixed
+k:       8
+expect:  RefutedWithCex

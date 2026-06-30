@@ -1,0 +1,6 @@
+// Generated one-property split of ../duplicate_packet_suppressor.p4ltl.
+// Source property: drop_excludes_allow.
+
+//#register_write seq0_seen_reg 0 0
+
+//#LTLProperty: [](AP(meta.drop == 1) ==> !(AP(meta.allow == 1)))

@@ -1,0 +1,9 @@
+# TNA parser select.
+# Packet 1: ethertype 0x0800 + 4-byte ipv4 stub (nexthop=0x05) ⇒ forward to
+#           port 5, full frame (ethernet + ipv4) preserved.
+packet 0 00000000000200000000000108004500ff05
+expect 5 00000000000200000000000108004500ff05
+# Packet 2: ethertype 0x86dd (no ipv4) ⇒ default forward to port 7, only the
+#           14-byte ethernet header is emitted.
+packet 0 00000000000200000000000186dd
+expect 7 00000000000200000000000186dd

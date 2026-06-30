@@ -1,0 +1,7 @@
+# The second step also does not drop. Sound verdict: Proved. Bare-X probe (no
+# enclosing G), which exercises a single-step shift in the general automaton.
+program: neverdrop.p4
+inline:  X(!drop)
+model:   ByActions/Fixed
+k:       8
+expect:  Proved

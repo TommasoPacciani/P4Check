@@ -1,0 +1,4 @@
+# Named header initializer { c=.., a=.., b=.. } reordered to declaration order
+# a, b, c -> emitted bytes 11 22 33 regardless of the input packet.
+packet 0 000000
+expect 0 112233

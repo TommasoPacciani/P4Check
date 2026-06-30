@@ -1,0 +1,7 @@
+# drop holds at step 0, so "true until drop" is satisfied immediately. Sound
+# verdict: Proved. UNTIL-operator probe.
+program: alldrop.p4
+inline:  true U drop
+model:   ByActions/Fixed
+k:       2
+expect:  Proved

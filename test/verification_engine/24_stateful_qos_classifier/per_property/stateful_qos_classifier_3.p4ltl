@@ -1,0 +1,6 @@
+// Generated one-property split of ../stateful_qos_classifier.p4ltl.
+// Source property: low_priority_f0_excludes_high.
+
+//#register_write priority_state_f0 0 0
+
+//#LTLProperty: [](AP(meta.priority_low_f0 == 1) ==> !(AP(meta.priority_high_f0 == 1)))

@@ -1,0 +1,12 @@
+# for-in 0..n, sum++ each iter, break when i == 5.
+# n=10: i=0..4 then break -> sum=5=0x05
+packet 0 0a00000000
+expect 0 0a00000005
+
+# n=3: range 0..3 exhausts before i==5 -> sum=4=0x04
+packet 0 0300000000
+expect 0 0300000004
+
+# n=0: range 0..0 is a single iteration (i=0) -> sum=1
+packet 0 0000000000
+expect 0 0000000001

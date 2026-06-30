@@ -1,0 +1,4 @@
+// Generated one-property split of ../ecmp_hash_forwarding.p4ltl.
+// Source property: selected_paths_are_exclusive.
+
+//#LTLProperty: []((AP(meta.path0 == 1) || AP(meta.path1 == 1)) ==> !((AP(meta.path0 == 1) && AP(meta.path1 == 1))))

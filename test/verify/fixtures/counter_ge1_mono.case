@@ -1,0 +1,7 @@
+# Saturating increment is non-decreasing: c>=1 implies min(c+1,255)>=1. Once the
+# counter is nonzero it stays nonzero. Sound verdict: Proved (1-inductive).
+program: counter8.p4
+inline:  G((meta.c >= 1 @ MyIngress.end) -> X(meta.c >= 1 @ MyIngress.end))
+model:   ByActions/Fixed
+k:       1
+expect:  Proved

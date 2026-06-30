@@ -1,0 +1,12 @@
+# C-style for: sum of 1..n.
+# n = 5 -> 15 = 0x0f
+packet 0 0500000000
+expect 0 050000000f
+
+# n = 0 -> condition 1 <= 0 false immediately -> sum = 0
+packet 0 0000000000
+expect 0 0000000000
+
+# n = 6 -> 1+..+6 = 21 = 0x15
+packet 0 0600000000
+expect 0 0600000015

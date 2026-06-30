@@ -1,0 +1,6 @@
+// Generated one-property split of ../duplicate_packet_suppressor.p4ltl.
+// Source property: duplicate_seq0_drops.
+
+//#register_write seq0_seen_reg 0 0
+
+//#LTLProperty: []((AP(meta.seq0_packet == 1) && AP(meta.seq0_seen == 1)) ==> AP(meta.drop == 1))

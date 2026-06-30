@@ -1,0 +1,8 @@
+// Generated one-property split of ../learning_ethernet_switch.p4ltl.
+// Source property: forward_never_to_ingress.
+
+//#register_write learned_reg 0 0
+//#register_write learned_reg 1 0
+//#register_write learned_reg 2 0
+
+//#LTLProperty: [](AP(meta.forward == 1) ==> !(AP(meta.out_is_inport == 1)))

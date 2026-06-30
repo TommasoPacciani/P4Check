@@ -1,0 +1,6 @@
+// P4LTL translation of flowlet_switching.tl.
+// Source properties: path0_sticks_until_timeout, path1_sticks_until_timeout, timeout_eventually_opens_new_flowlet, new_flowlet_eventually_has_path.
+
+//#register_write flowlet_active_f0_reg 0 0
+//#register_write flowlet_path_f0_reg 0 0
+//#LTLProperty: ([]((AP(meta.flowlet_active_f0 == 1) && AP(meta.path0 == 1)) ==> X(AP(meta.path0 == 1) || AP(meta.flowlet_timeout_f0 == 1))) && []((AP(meta.flowlet_active_f0 == 1) && AP(meta.path1 == 1)) ==> X(AP(meta.path1 == 1) || AP(meta.flowlet_timeout_f0 == 1))) && [](AP(meta.flowlet_timeout_f0 == 1) ==> <>(AP(meta.new_flowlet_f0 == 1))) && [](AP(meta.new_flowlet_f0 == 1) ==> <>(AP(meta.path0 == 1) || AP(meta.path1 == 1))))

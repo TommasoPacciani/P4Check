@@ -1,0 +1,7 @@
+// Generated one-property split of ../flowlet_switching.p4ltl.
+// Source property: timeout_eventually_opens_new_flowlet.
+
+//#register_write flowlet_active_f0_reg 0 0
+//#register_write flowlet_path_f0_reg 0 0
+
+//#LTLProperty: [](AP(meta.flowlet_timeout_f0 == 1) ==> <>(AP(meta.new_flowlet_f0 == 1)))

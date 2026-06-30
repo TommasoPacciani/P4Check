@@ -1,0 +1,4 @@
+// Generated one-property split of ../ecmp_hash_forwarding.p4ltl.
+// Source property: forward_has_valid_nexthop.
+
+//#LTLProperty: [](AP(meta.forward == 1) ==> AP(meta.valid_nexthop == 1))

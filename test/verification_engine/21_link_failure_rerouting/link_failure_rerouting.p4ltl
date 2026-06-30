@@ -1,0 +1,5 @@
+// P4LTL translation of link_failure_rerouting.tl.
+// Source properties: primary_failure_eventually_uses_backup, primary_failure_without_backup_drops, forward_avoids_failed_primary, reroute_requires_valid_backup_path.
+
+//#register_write active_path_reg 0 0
+//#LTLProperty: ([]((AP(meta.link0_down == 1) && AP(meta.path0 == 1) && AP(meta.link1_up == 1)) ==> <>(AP(meta.path1 == 1) && AP(meta.rerouted == 1))) && []((AP(meta.link0_down == 1) && !(AP(meta.link1_up == 1))) ==> AP(meta.drop == 1)) && [](AP(meta.forward == 1) ==> !((AP(meta.path0 == 1) && AP(meta.link0_down == 1)))) && [](AP(meta.rerouted == 1) ==> AP(meta.valid_backup_path == 1)))

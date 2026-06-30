@@ -1,0 +1,7 @@
+# false R (!drop) is equivalent to G(!drop), which holds here. Sound verdict:
+# Proved. RELEASE-operator probe (the release-class acceptance in the GBA).
+program: neverdrop.p4
+inline:  false R (!drop)
+model:   ByActions/Fixed
+k:       1
+expect:  Proved

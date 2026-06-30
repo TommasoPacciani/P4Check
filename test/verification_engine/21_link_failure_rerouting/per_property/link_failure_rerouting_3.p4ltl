@@ -1,0 +1,6 @@
+// Generated one-property split of ../link_failure_rerouting.p4ltl.
+// Source property: forward_avoids_failed_primary.
+
+//#register_write active_path_reg 0 0
+
+//#LTLProperty: [](AP(meta.forward == 1) ==> !((AP(meta.path0 == 1) && AP(meta.link0_down == 1))))

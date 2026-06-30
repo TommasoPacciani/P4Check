@@ -1,0 +1,7 @@
+// P4LTL translation of learning_ethernet_switch.tl.
+// Source properties: packet_from_h1_eventually_learned, unknown_destination_floods, known_destination_unicasts, forward_never_to_ingress.
+
+//#register_write learned_reg 0 0
+//#register_write learned_reg 1 0
+//#register_write learned_reg 2 0
+//#LTLProperty: ([](AP(meta.packet_from_h1 == 1) ==> <>(AP(meta.mac_h1_learned == 1))) && [](AP(meta.dst_unknown == 1) ==> AP(meta.flood == 1)) && [](AP(meta.dst_known == 1) ==> AP(meta.unicast == 1)) && [](AP(meta.forward == 1) ==> !(AP(meta.out_is_inport == 1))))

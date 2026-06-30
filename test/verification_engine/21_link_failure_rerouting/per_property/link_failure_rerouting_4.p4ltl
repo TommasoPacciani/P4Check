@@ -1,0 +1,6 @@
+// Generated one-property split of ../link_failure_rerouting.p4ltl.
+// Source property: reroute_requires_valid_backup_path.
+
+//#register_write active_path_reg 0 0
+
+//#LTLProperty: [](AP(meta.rerouted == 1) ==> AP(meta.valid_backup_path == 1))

@@ -1,0 +1,7 @@
+# Strict toggle: end==0 this step forces end==1 next step (0^1==1). Sound verdict:
+# Proved (depends only on the transition).
+program: toggle.p4
+inline:  G((meta.tg == 0 @ MyIngress.end) -> X(meta.tg == 1 @ MyIngress.end))
+model:   ByActions/Fixed
+k:       8
+expect:  Proved

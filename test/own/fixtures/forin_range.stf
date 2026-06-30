@@ -1,0 +1,18 @@
+# for-in over a range: sum of 1..n into the 32-bit sum field.
+# Header layout: n (1 byte) | sum (4 bytes).
+
+# n = 5 -> 1+2+3+4+5 = 15 = 0x0000000f
+packet 0 0500000000
+expect 0 050000000f
+
+# n = 0 -> range 1..0 is empty -> 0 iterations -> sum = 0
+packet 0 0000000000
+expect 0 0000000000
+
+# n = 1 -> sum = 1
+packet 0 0100000000
+expect 0 0100000001
+
+# n = 4 -> 1+2+3+4 = 10 = 0x0a
+packet 0 0400000000
+expect 0 040000000a

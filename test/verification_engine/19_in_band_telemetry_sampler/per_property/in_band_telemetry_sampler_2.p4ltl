@@ -1,0 +1,4 @@
+// Generated one-property split of ../in_band_telemetry_sampler.p4ltl.
+// Source property: sampled_forward_has_timestamp.
+
+//#LTLProperty: []((AP(meta.sampled_packet == 1) && AP(meta.forward == 1)) ==> AP(meta.timestamp_written == 1))

@@ -1,0 +1,8 @@
+# "The counter changes every step" is FALSE at the saturation fixpoint: at c=255
+# the next value is also 255. Sound verdict: Refuted (witness: pre-state 255).
+# Probes a forall-binder cross-step claim refuted by an arithmetic boundary.
+program: counter8.p4
+inline:  forall v : bit<8>. G((meta.c == v @ MyIngress.end) -> X(meta.c != v @ MyIngress.end))
+model:   ByActions/Fixed
+k:       1
+expect:  Refuted

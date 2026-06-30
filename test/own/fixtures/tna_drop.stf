@@ -1,0 +1,3 @@
+# TNA drop: a packet entering on port 0 with drop_ctl bit 0 set produces no
+# output (the single forwarding copy is gated off).
+packet 0 0000000000020000000000010800

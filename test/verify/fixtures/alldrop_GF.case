@@ -1,0 +1,7 @@
+# drop holds at every step, so "infinitely often drop" holds. Sound verdict:
+# Proved. NESTED G(F .) probe over the Buchi product.
+program: alldrop.p4
+inline:  G(F(drop))
+model:   ByActions/Fixed
+k:       2
+expect:  Proved

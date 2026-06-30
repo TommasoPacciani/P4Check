@@ -1,0 +1,4 @@
+# Nested bit-slices on header fields (Object cell path).
+# a high nibble zeroed: 0xff -> 0x0f ; b = b[7:4][3:1] = 0b101 = 0x05
+packet 0 0000
+expect 0 0f05

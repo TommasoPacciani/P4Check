@@ -1,0 +1,5 @@
+// P4LTL translation of stateful_firewall.tl.
+// Source properties: syn_from_inside_creates_pending, pending_synack_establishes, inbound_without_established_drops, inbound_established_allows, fin_eventually_closes.
+
+//#register_write conn_state 0 0
+//#LTLProperty: ([](AP(meta.syn_from_inside == 1) ==> X(AP(meta.state_syn_sent == 1))) && []((AP(meta.state_syn_sent == 1) && AP(meta.synack_from_outside == 1)) ==> X(AP(meta.state_established == 1))) && []((AP(meta.inbound_packet == 1) && !(AP(meta.state_established == 1))) ==> AP(meta.drop == 1)) && []((AP(meta.inbound_packet == 1) && AP(meta.state_established == 1)) ==> AP(meta.allow == 1)) && [](AP(meta.fin_seen == 1) ==> <>(AP(meta.state_closed == 1))))

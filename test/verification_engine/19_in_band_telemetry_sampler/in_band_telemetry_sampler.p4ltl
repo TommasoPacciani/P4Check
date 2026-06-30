@@ -1,0 +1,4 @@
+// P4LTL translation of in_band_telemetry_sampler.tl.
+// Source properties: sampled_packet_eventually_reports, sampled_forward_has_timestamp, normal_packet_no_digest, digest_only_for_sampled.
+
+//#LTLProperty: ([](AP(meta.sampled_packet == 1) ==> <>(AP(meta.timestamp_written == 1) && AP(meta.digest_emitted == 1))) && []((AP(meta.sampled_packet == 1) && AP(meta.forward == 1)) ==> AP(meta.timestamp_written == 1)) && [](AP(meta.normal_packet == 1) ==> !(AP(meta.digest_emitted == 1))) && [](AP(meta.digest_emitted == 1) ==> AP(meta.sampled_packet == 1)))

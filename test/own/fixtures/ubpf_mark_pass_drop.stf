@@ -1,0 +1,7 @@
+packet 0 01
+expect 1 01
+
+packet 0 ff
+
+packet 0 ee
+expect 1 ee

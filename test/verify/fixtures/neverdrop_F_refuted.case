@@ -1,0 +1,7 @@
+# The all-forward run never drops, so eventually-drop is false. Sound verdict:
+# Refuted (the all-forward lasso is the counterexample). LIVENESS-REFUTE probe.
+program: neverdrop.p4
+inline:  F(drop)
+model:   ByActions/Fixed
+k:       2
+expect:  Refuted

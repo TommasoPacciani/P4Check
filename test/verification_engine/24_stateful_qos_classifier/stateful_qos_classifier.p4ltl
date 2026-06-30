@@ -1,0 +1,5 @@
+// P4LTL translation of stateful_qos_classifier.tl.
+// Source properties: good_flow_f0_eventually_high_or_normal, misbehaving_flow_f0_eventually_low, low_priority_f0_excludes_high, high_priority_f0_with_congestion_eventually_demoted.
+
+//#register_write priority_state_f0 0 0
+//#LTLProperty: ([](AP(meta.good_flow_f0 == 1) ==> <>(AP(meta.priority_high_f0 == 1) || AP(meta.priority_normal_f0 == 1))) && [](AP(meta.misbehaving_flow_f0 == 1) ==> <>(AP(meta.priority_low_f0 == 1))) && [](AP(meta.priority_low_f0 == 1) ==> !(AP(meta.priority_high_f0 == 1))) && []((AP(meta.priority_high_f0 == 1) && AP(meta.congestion == 1)) ==> <>(AP(meta.priority_normal_f0 == 1) || AP(meta.priority_low_f0 == 1))))

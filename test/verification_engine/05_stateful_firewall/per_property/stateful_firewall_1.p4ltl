@@ -1,0 +1,6 @@
+// Generated one-property split of ../stateful_firewall.p4ltl.
+// Source property: syn_from_inside_creates_pending.
+
+//#register_write conn_state 0 0
+
+//#LTLProperty: [](AP(meta.syn_from_inside == 1) ==> X(AP(meta.state_syn_sent == 1)))

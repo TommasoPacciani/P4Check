@@ -1,0 +1,4 @@
+// P4LTL translation of ecmp_hash_forwarding.tl.
+// Source properties: forward_has_valid_nexthop, stable_flow_f0_hash_path0_selects_path0, stable_flow_f0_hash_path1_selects_path1, selected_paths_are_exclusive, flow_f0_eventually_selects_ecmp_path.
+
+//#LTLProperty: ([](AP(meta.forward == 1) ==> AP(meta.valid_nexthop == 1)) && []((AP(meta.flow_f0 == 1) && AP(meta.hash_path0 == 1) && !(AP(meta.route_change == 1))) ==> AP(meta.path0 == 1)) && []((AP(meta.flow_f0 == 1) && AP(meta.hash_path1 == 1) && !(AP(meta.route_change == 1))) ==> AP(meta.path1 == 1)) && []((AP(meta.path0 == 1) || AP(meta.path1 == 1)) ==> !((AP(meta.path0 == 1) && AP(meta.path1 == 1)))) && [](AP(meta.flow_f0 == 1) ==> <>(AP(meta.path0 == 1) || AP(meta.path1 == 1))))

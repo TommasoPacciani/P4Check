@@ -1,0 +1,7 @@
+// Generated one-property split of ../ddos_blacklist.p4ltl.
+// Source property: blacklisted_src0_packets_drop.
+
+//#register_write blacklist_state_reg 0 0
+//#register_write blacklist_ttl_reg 0 0
+
+//#LTLProperty: []((AP(meta.blacklisted_src0 == 1) && AP(meta.src0_packet == 1)) ==> AP(meta.drop == 1))

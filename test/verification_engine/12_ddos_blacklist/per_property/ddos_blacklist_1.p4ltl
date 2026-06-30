@@ -1,0 +1,7 @@
+// Generated one-property split of ../ddos_blacklist.p4ltl.
+// Source property: attack_signature_eventually_blacklists_src0.
+
+//#register_write blacklist_state_reg 0 0
+//#register_write blacklist_ttl_reg 0 0
+
+//#LTLProperty: [](AP(meta.attack_signature_src0 == 1) ==> <>(AP(meta.blacklisted_src0 == 1)))

@@ -1,0 +1,5 @@
+// P4LTL translation of register_packet_cache.tl.
+// Source properties: hit_lookup_eventually_sends_cached_response, miss_lookup_eventually_forwards_backend, insert_event_installs_entry, matching_present_lookup_hits.
+
+//#register_write cache_valid_reg 0 0
+//#LTLProperty: ([]((AP(meta.cache_lookup == 1) && AP(meta.cache_hit == 1)) ==> <>(AP(meta.cached_response_sent == 1))) && []((AP(meta.cache_lookup == 1) && AP(meta.cache_miss == 1)) ==> <>(AP(meta.backend_forwarded == 1))) && [](AP(meta.cache_insert == 1) ==> X(AP(meta.cache_entry_present == 1))) && []((AP(meta.cache_entry_present == 1) && AP(meta.matching_lookup == 1)) ==> AP(meta.cache_hit == 1)))

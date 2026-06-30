@@ -1,0 +1,13 @@
+// Generated one-property split of ../stateful_nat.p4ltl.
+// Source property: public_reply_miss_drops.
+
+//#register_write slot_valid_reg 0 0
+//#register_write slot_valid_reg 1 0
+//#register_write internal_addr_reg 0 0
+//#register_write internal_addr_reg 1 0
+//#register_write internal_port_reg 0 0
+//#register_write internal_port_reg 1 0
+//#register_write public_port_reg 0 0
+//#register_write public_port_reg 1 0
+
+//#LTLProperty: []((AP(meta.public_reply == 1) && AP(meta.reverse_mapping_hit != 1)) ==> AP(meta.drop == 1))

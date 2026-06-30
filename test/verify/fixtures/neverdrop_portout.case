@@ -1,0 +1,8 @@
+# egress_spec is set to 1 on every packet. Sound verdict: Proved. Probes the
+# port_out value atom inside a comparison (port_out == 1), a shape the hand-wired
+# suite only uses bare (and only to assert a loud failure on multi-egress).
+program: neverdrop.p4
+inline:  G(port_out == 1)
+model:   ByActions/Fixed
+k:       1
+expect:  Proved

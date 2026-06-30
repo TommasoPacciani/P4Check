@@ -1,0 +1,6 @@
+// Generated one-property split of ../arp_cache_proxy_arp.p4ltl.
+// Source property: miss_request_eventually_goes_to_controller.
+
+//#register_write cache_valid_reg 0 0
+
+//#LTLProperty: []((AP(meta.arp_request == 1) && AP(meta.cache_miss == 1)) ==> <>(AP(meta.controller_sent == 1)))

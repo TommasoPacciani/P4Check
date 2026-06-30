@@ -1,0 +1,4 @@
+# set_ab(y = 0x22, x = 0x11): reordered named args bind x=0x11, y=0x22,
+# so a=0x11, b=0x22 -> emitted bytes 11 22 (positional misread would be 22 11).
+packet 0 0000
+expect 0 1122

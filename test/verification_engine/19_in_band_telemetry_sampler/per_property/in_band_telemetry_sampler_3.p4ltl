@@ -1,0 +1,4 @@
+// Generated one-property split of ../in_band_telemetry_sampler.p4ltl.
+// Source property: normal_packet_no_digest.
+
+//#LTLProperty: [](AP(meta.normal_packet == 1) ==> !(AP(meta.digest_emitted == 1)))

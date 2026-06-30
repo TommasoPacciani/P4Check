@@ -1,0 +1,76 @@
+packages:
+  .
+
+-- Vendored forks are promoted out of `packages:` into `source-repository-package`
+-- so they build ONCE into the shared cabal store (keyed by the pinned commit) and
+-- are reused read-only by every git worktree, instead of recompiling per-worktree
+-- dist-newstyle. See WORKFLOW.md. They are pinned to local commits in the main
+-- tree's checkouts (local `location`, so no network/push). Editing a fork =
+-- commit it in sources/<fork> and bump the `tag` here.
+-- (haskell-skills is disabled for now; nothing depends on it.)
+
+-- Vendored grisette fork with theory-of-arrays support (RobinWebbers + our
+-- refinements), branch p4check/symbolic-arrays. Shadows Hackage grisette
+-- 0.13.0.1. See .plans/symarray/direction.md.
+source-repository-package
+  type: git
+  location: /home/t/Documents/papers/sigcomm/p4check2/sources/grisette-robin
+  tag: 5d9b510cdcad2ec3f7414ffd135c7b93acb89cf8
+  subdir: .
+
+-- Vendored sbv fork (branch p4check/array-eq-fix, at upstream v13.5) carrying our
+-- concrete theory-of-arrays equality fix in Data/SBV/Core/Operations.hs
+-- (svArrEqual) -- it decides every concrete-vs-concrete array equality exactly in
+-- Haskell instead of deferring to the solver, whose extensional array theory is
+-- unsound for arrays differing only in their default/const region (e.g. z3 4.15)
+-- -- plus pointwise array-model extraction. Shadows Hackage sbv 13.5. See
+-- .plans/symarray.
+source-repository-package
+  type: git
+  location: https://github.com/TommasoPacciani/sbv.git
+  tag: 0e4e1a202f1cc88fb03fc681f84a51b15cf3f5a9
+
+-- Vendored mvd-temporal helper library (local).
+source-repository-package
+  type: git
+  location: /home/t/Documents/papers/sigcomm/p4check2/sources/mvd-temporal
+  tag: 890ed981e98438d81ca4d6e861cd9568de2ad513
+
+-- The patched sbv 12.1 WASM fork is set aside for now: grisette's array support
+-- needs sbv >= 13.4 (12.1 lacks SatModel (ArrayModel ...) for decoding arrays
+-- from models). The WASM/browser z3 backend is unused in this project; the WASM
+-- patch can be rebased onto sbv 13.x later (the WASM commit is preserved in the
+-- sources/sbv fork history / TommasoPacciani origin). Original pin for reference:
+--
+-- source-repository-package
+--   type: git
+--   location: https://github.com/TommasoPacciani/sbv.git
+--   tag: cf1f2f06b7dd727a9e0fbb6df41be93007e158a3
+
+tests: True
+
+-- The vendored grisette fork's own `spec`/`doctest` suites are NOT built by
+-- default here (they reference SymOrd for FP rounding modes, which the fork
+-- dropped). We DO want our added `array-spec` soundness suite, so tests are
+-- enabled for grisette but only the `array-spec` target is ever built
+-- explicitly (`cabal build grisette:array-spec`); `spec`/`doctest` are left
+-- alone and never requested.
+package grisette
+  tests: True
+  benchmarks: False
+
+-- Pin sbv to 13.5 (the version of our vendored local sbv fork above). The local
+-- package shadows Hackage; this constraint just keeps any transitive resolution
+-- on the same version.
+constraints: sbv == 13.5
+
+-- Use all available CPU cores for building packages in parallel
+-- jobs: $ncpus
+jobs: 3
+
+-- Enable GHC's job semaphore to cleanly share cores between modules
+semaphore: True
+
+-- Automatically pass the parallel flag to GHC for internal modules
+program-options
+  ghc-options: -j

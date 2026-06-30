@@ -1,0 +1,5 @@
+// P4LTL translation of duplicate_packet_suppressor.tl.
+// Source properties: first_seq0_eventually_allowed_and_recorded, duplicate_seq0_drops, record_seq0_persists_seen, drop_excludes_allow.
+
+//#register_write seq0_seen_reg 0 0
+//#LTLProperty: ([]((AP(meta.seq0_packet == 1) && !(AP(meta.seq0_seen == 1))) ==> <>(AP(meta.allow == 1) && AP(meta.record_seq0 == 1))) && []((AP(meta.seq0_packet == 1) && AP(meta.seq0_seen == 1)) ==> AP(meta.drop == 1)) && [](AP(meta.record_seq0 == 1) ==> X(AP(meta.seq0_seen == 1))) && [](AP(meta.drop == 1) ==> !(AP(meta.allow == 1))))

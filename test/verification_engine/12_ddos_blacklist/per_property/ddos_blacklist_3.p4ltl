@@ -1,0 +1,7 @@
+// Generated one-property split of ../ddos_blacklist.p4ltl.
+// Source property: expired_blacklist_eventually_unblacklists_src0.
+
+//#register_write blacklist_state_reg 0 0
+//#register_write blacklist_ttl_reg 0 0
+
+//#LTLProperty: []((AP(meta.blacklisted_src0 == 1) && AP(meta.blacklist_ttl_expired == 1)) ==> <>(AP(meta.unblacklisted_src0 == 1)))

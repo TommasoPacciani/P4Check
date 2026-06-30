@@ -1,0 +1,6 @@
+// Generated one-property split of ../link_failure_rerouting.p4ltl.
+// Source property: primary_failure_without_backup_drops.
+
+//#register_write active_path_reg 0 0
+
+//#LTLProperty: []((AP(meta.link0_down == 1) && !(AP(meta.link1_up == 1))) ==> AP(meta.drop == 1))

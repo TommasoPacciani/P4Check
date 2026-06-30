@@ -1,0 +1,6 @@
+// Generated one-property split of ../stateful_firewall.p4ltl.
+// Source property: inbound_without_established_drops.
+
+//#register_write conn_state 0 0
+
+//#LTLProperty: []((AP(meta.inbound_packet == 1) && !(AP(meta.state_established == 1))) ==> AP(meta.drop == 1))

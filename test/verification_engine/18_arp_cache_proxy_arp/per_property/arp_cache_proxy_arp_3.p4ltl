@@ -1,0 +1,6 @@
+// Generated one-property split of ../arp_cache_proxy_arp.p4ltl.
+// Source property: learn_event_installs_entry.
+
+//#register_write cache_valid_reg 0 0
+
+//#LTLProperty: [](AP(meta.learn_event == 1) ==> X(AP(meta.entry_present == 1)))

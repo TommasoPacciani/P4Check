@@ -1,0 +1,4 @@
+// Generated one-property split of ../acl_deny_overrides_allow.p4ltl.
+// Source property: forward_has_no_deny_match.
+
+//#LTLProperty: [](AP(meta.forward == 1) ==> AP(meta.deny_match == 0))

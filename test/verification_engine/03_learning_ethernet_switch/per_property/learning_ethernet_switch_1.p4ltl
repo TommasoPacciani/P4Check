@@ -1,0 +1,8 @@
+// Generated one-property split of ../learning_ethernet_switch.p4ltl.
+// Source property: packet_from_h1_eventually_learned.
+
+//#register_write learned_reg 0 0
+//#register_write learned_reg 1 0
+//#register_write learned_reg 2 0
+
+//#LTLProperty: [](AP(meta.packet_from_h1 == 1) ==> <>(AP(meta.mac_h1_learned == 1)))

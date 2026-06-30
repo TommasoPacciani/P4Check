@@ -1,0 +1,4 @@
+// Generated one-property split of ../in_band_telemetry_sampler.p4ltl.
+// Source property: digest_only_for_sampled.
+
+//#LTLProperty: [](AP(meta.digest_emitted == 1) ==> AP(meta.sampled_packet == 1))

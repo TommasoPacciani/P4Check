@@ -1,0 +1,5 @@
+# TNA forwarding: a packet entering on port 0 is forwarded to port 1 unchanged
+# (ingress sets ucast_egress_port = 1; egress is pass-through).
+# Frame: dst=..02 src=..01 ethertype=0x0800.
+packet 0 0000000000020000000000010800
+expect 1 0000000000020000000000010800

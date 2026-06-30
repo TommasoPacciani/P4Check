@@ -1,0 +1,8 @@
+// Generated one-property split of ../bloom_filter_membership_tracker.p4ltl.
+// Source property: query_item0_definitely_absent_is_not_maybe_present.
+
+//#register_write bloom_bit0_reg 0 0
+//#register_write bloom_bit1_reg 0 0
+//#register_write bloom_bit2_reg 0 0
+
+//#LTLProperty: []((AP(meta.query_item0 == 1) && AP(meta.definitely_absent_item0 == 1)) ==> !(AP(meta.bloom_maybe_present_item0 == 1)))

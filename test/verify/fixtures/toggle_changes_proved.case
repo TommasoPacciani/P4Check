@@ -1,0 +1,7 @@
+# The toggle value differs every step (v -> v^1 != v). Sound verdict: Proved for
+# all v. Probes a forall-binder cross-step claim that genuinely holds.
+program: toggle.p4
+inline:  forall v : bit<1>. G((meta.tg == v @ MyIngress.end) -> X(meta.tg != v @ MyIngress.end))
+model:   ByActions/Fixed
+k:       8
+expect:  Proved

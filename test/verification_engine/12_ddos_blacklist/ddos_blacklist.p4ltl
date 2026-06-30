@@ -1,0 +1,6 @@
+// P4LTL translation of ddos_blacklist.tl.
+// Source properties: attack_signature_eventually_blacklists_src0, blacklisted_src0_packets_drop, expired_blacklist_eventually_unblacklists_src0, unblacklisted_src0_is_not_blacklisted.
+
+//#register_write blacklist_state_reg 0 0
+//#register_write blacklist_ttl_reg 0 0
+//#LTLProperty: ([](AP(meta.attack_signature_src0 == 1) ==> <>(AP(meta.blacklisted_src0 == 1))) && []((AP(meta.blacklisted_src0 == 1) && AP(meta.src0_packet == 1)) ==> AP(meta.drop == 1)) && []((AP(meta.blacklisted_src0 == 1) && AP(meta.blacklist_ttl_expired == 1)) ==> <>(AP(meta.unblacklisted_src0 == 1))) && [](AP(meta.unblacklisted_src0 == 1) ==> !(AP(meta.blacklisted_src0 == 1))))

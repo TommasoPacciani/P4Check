@@ -1,0 +1,6 @@
+# Every packet is dropped on every path. Sound verdict: Proved.
+program: alldrop.p4
+inline:  G(drop)
+model:   ByActions/Fixed
+k:       1
+expect:  Proved

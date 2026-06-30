@@ -1,0 +1,4 @@
+// Generated one-property split of ../acl_deny_overrides_allow.p4ltl.
+// Source property: deny_overrides_allow.
+
+//#LTLProperty: []((AP(meta.deny_match == 1) && AP(meta.allow_match == 1)) ==> AP(meta.drop == 1))

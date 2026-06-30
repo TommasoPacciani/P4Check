@@ -1,0 +1,8 @@
+# Whenever the deny action is applied its body drops the packet, independent of
+# which entries the controller installs. Sound verdict: Proved under Fresh.
+# Probes the table-hit atom (hit@action) gating the drop outcome.
+program: gate.p4
+inline:  G(hit@deny -> drop)
+model:   ByActions/Fresh
+k:       1
+expect:  Proved
