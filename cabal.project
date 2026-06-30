@@ -4,7 +4,7 @@ packages:
 -- Vendored forks are promoted out of `packages:` into `source-repository-package`
 -- so they build ONCE into the shared cabal store (keyed by the pinned commit) and
 -- are reused read-only by every git worktree, instead of recompiling per-worktree
--- dist-newstyle. See WORKFLOW.md. They are pinned to local commits in the main
+-- dist-newstyle. See AGENTS.md ("Working style"). They are pinned to local commits in the main
 -- tree's checkouts (local `location`, so no network/push). Editing a fork =
 -- commit it in sources/<fork> and bump the `tag` here.
 -- (haskell-skills is disabled for now; nothing depends on it.)

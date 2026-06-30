@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Session worktree lifecycle. See WORKFLOW.md.
-#   session.sh start <slug>   # branch goal/<slug> + worktrees/<slug> + plans symlink
+# Session worktree lifecycle. See AGENTS.md ("Working style").
+#   session.sh start <slug>   # branch goal/<slug> + worktrees/<slug> + plans & AGENTS.md symlinks
 #   session.sh end   <slug>   # remove the worktree (branch is kept)
 set -euo pipefail
 
@@ -15,6 +15,7 @@ case "$cmd" in
     [ -n "$slug" ] || { echo "usage: session.sh start <slug>" >&2; exit 2; }
     git -C "$root" worktree add "worktrees/$slug" -b "goal/$slug"
     ln -s "$plans" "$root/worktrees/$slug/plans"
+    ln -s "$root/AGENTS.md" "$root/worktrees/$slug/AGENTS.md"
     echo "session '$slug' -> worktrees/$slug on branch goal/$slug"
     ;;
   end)

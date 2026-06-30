@@ -14,7 +14,7 @@ AGENTS.md
 .gitold/
 .githooks/
 
-# Session worktrees and the symlinked standalone planning repo (see WORKFLOW.md)
+# Session worktrees and the symlinked standalone planning repo (see AGENTS.md, "Working style")
 worktrees/
 /plans
 
