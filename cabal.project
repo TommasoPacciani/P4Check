@@ -4,9 +4,10 @@ packages:
 -- Vendored forks are promoted out of `packages:` into `source-repository-package`
 -- so they build ONCE into the shared cabal store (keyed by the pinned commit) and
 -- are reused read-only by every git worktree, instead of recompiling per-worktree
--- dist-newstyle. See AGENTS.md ("Working style"). They are pinned to local commits in the main
--- tree's checkouts (local `location`, so no network/push). Editing a fork =
--- commit it in sources/<fork> and bump the `tag` here.
+-- dist-newstyle. See AGENTS.md ("Working style"). They are pinned to commits
+-- hosted on GitHub forks (under TommasoPacciani), so a clone off this machine
+-- resolves them. Editing a fork = commit it in sources/<fork>, push, and bump
+-- the `tag` here.
 -- (haskell-skills is disabled for now; nothing depends on it.)
 
 -- Vendored grisette fork with theory-of-arrays support (RobinWebbers + our
@@ -14,7 +15,7 @@ packages:
 -- 0.13.0.1. See .plans/symarray/direction.md.
 source-repository-package
   type: git
-  location: /home/t/Documents/papers/sigcomm/p4check2/sources/grisette-robin
+  location: https://github.com/TommasoPacciani/grisette.git
   tag: 5d9b510cdcad2ec3f7414ffd135c7b93acb89cf8
   subdir: .
 
@@ -30,10 +31,10 @@ source-repository-package
   location: https://github.com/TommasoPacciani/sbv.git
   tag: 0e4e1a202f1cc88fb03fc681f84a51b15cf3f5a9
 
--- Vendored mvd-temporal helper library (local).
+-- Vendored mvd-temporal helper library.
 source-repository-package
   type: git
-  location: /home/t/Documents/papers/sigcomm/p4check2/sources/mvd-temporal
+  location: https://github.com/TommasoPacciani/mvd.git
   tag: 890ed981e98438d81ca4d6e861cd9568de2ad513
 
 -- The patched sbv 12.1 WASM fork is set aside for now: grisette's array support
@@ -64,13 +65,20 @@ package grisette
 -- on the same version.
 constraints: sbv == 13.5
 
--- Use all available CPU cores for building packages in parallel
+-- Single-package build at a time.
 -- jobs: $ncpus
-jobs: 3
+jobs: 1
 
--- Enable GHC's job semaphore to cleanly share cores between modules
-semaphore: True
+-- Job semaphore DISABLED on purpose. With -jsem, GHC sets its RTS capability
+-- count (-N) to the processor count (16 here) REGARDLESS of -j, so its parallel
+-- GC fans out across every core and the machine power/thermal-throttles to a
+-- crawl. With the semaphore off and no -j, GHC uses a single capability. Note
+-- cabal strips +RTS/-RTS tokens from ghc-options, so the RTS cannot be pinned
+-- there.
+semaphore: False
 
--- Cap GHC's parallel module compilation to 3 cores (bare -j uses ALL cores).
-program-options
-  ghc-options: -j3
+-- No -j: GHC compiles modules serially on a single capability (bare -j or -jsem
+-- would otherwise fan the RTS out across all cores and throttle the machine).
+-- Bump back to -j3 once the core-count issue is no longer a concern.
+-- program-options
+--   ghc-options: -j3

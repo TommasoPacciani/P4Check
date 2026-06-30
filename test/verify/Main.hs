@@ -50,6 +50,7 @@ import Verify.Temporal.Logic (LTL(..), ltlFormula)
 import Verify.P4TVP4LTL (translate)
 
 import qualified CoreTermTests
+import qualified CoreModelTests
 
 import Runtime.Env
   ( RunConfig(..), CPInputModel(..), ActionLifetime(..)
@@ -71,7 +72,7 @@ fixtures = "test/verify/fixtures"
 main :: IO ()
 main = do
   caseTree <- discoverCases
-  defaultMain $ testGroup "verify" (CoreTermTests.tests : handWired ++ [caseTree])
+  defaultMain $ testGroup "verify" (CoreTermTests.tests : CoreModelTests.tests : handWired ++ [caseTree])
 
 -- | The original hand-wired cases (kept verbatim; the data-driven @*.case@
 -- discovery is additive, see 'discoverCases').
@@ -174,7 +175,7 @@ handWired =
                 { riControl = (riControl (mkRunInput [] (CPByActions Fixed)))
                     { cpiReplication = ReplicationConfig
                         { replMcastGroups = []
-                        , replMirrorSessions = [(5, MirrorSession [Replica 0 2 0] Nothing False)]
+                        , replMirrorSessions = [(5, MirrorSession [Replica 0 2 0 Nothing Nothing] Nothing False)]
                         , replMirrorMcGroups = []
                         }
                     }
