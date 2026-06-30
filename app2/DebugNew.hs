@@ -35,6 +35,7 @@ import CLI
   , modelOption
   , p4FileArg
   , stfFileOption
+  , Backend (..)
   )
 import Runtime.Env (CPInputModel)
 import P4 (eulerEvents)
@@ -81,7 +82,7 @@ main =
               Left err     -> putStrLn err
               Right events -> runTUI p4File src [Epoch events False]
       Ltl ltlFile model ->
-        loadVerifyReplay NativeLtl includeDirs p4File ltlFile model >>= \case
+        loadVerifyReplay SolverBackend NativeLtl includeDirs p4File ltlFile model >>= \case
           Left err -> putStrLn err
           Right lr -> case lrEpochs lr of
             []  -> putStrLn (verdictLine (lrVerdict lr) ++ " — nothing to debug")

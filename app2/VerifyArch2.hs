@@ -17,23 +17,29 @@ import Options.Applicative
 import Grisette.Unified (EvalModeTag (..))
 
 import Runtime.Env (CPInputModel)
+import Verify.NuXmv.Runner (NuXmvConfig (..))
 import CLI
   ( LoadResult (..)
   , VerdictView (..)
   , SpecFormat (..)
+  , Backend (..)
   , includeDirsOption
   , loadVerifyReplay
   , ltlFileArg
   , modelOption
   , p4FileArg
   , specFormatOption
+  , backendOption
   )
 import Session (Epoch (..))
 
 main :: IO ()
 main = do
-  (p4File, ltlFile, includeDirs, model, fmt) <- execParser opts
-  loadVerifyReplay fmt includeDirs p4File ltlFile model >>= \case
+  (p4File, ltlFile, includeDirs, model, fmt, backend, keepModel) <- execParser opts
+  let backend' = case (backend, keepModel) of
+        (NuXmvBackend cfg, Just path) -> NuXmvBackend cfg { nuXmvKeepModel = Just path }
+        _                             -> backend
+  loadVerifyReplay backend' fmt includeDirs p4File ltlFile model >>= \case
     Left err -> emit (Aeson.object ["verdict" .= ("error" :: String), "reason" .= err, "epochs" .= ([] :: [Aeson.Value])])
     Right lr ->
       emit $
@@ -46,10 +52,19 @@ main = do
   where
     emit = BL.putStrLn . Aeson.encode
 
-opts :: ParserInfo (FilePath, FilePath, [FilePath], CPInputModel 'S, SpecFormat)
+keepModelOption :: Parser (Maybe FilePath)
+keepModelOption =
+  optional $
+    strOption
+      ( long "keep-model"
+          <> metavar "FILE"
+          <> help "persist the rendered nuXmv SMV module to FILE (nuxmv backend only)"
+      )
+
+opts :: ParserInfo (FilePath, FilePath, [FilePath], CPInputModel 'S, SpecFormat, Backend, Maybe FilePath)
 opts =
   info
-    ((,,,,) <$> p4FileArg <*> ltlFileArg <*> includeDirsOption <*> modelOption <*> specFormatOption <**> helper)
+    ((,,,,,,) <$> p4FileArg <*> ltlFileArg <*> includeDirsOption <*> modelOption <*> specFormatOption <*> backendOption <*> keepModelOption <**> helper)
     (progDesc "Verify a P4-LTL property and emit a one-shot JSON verdict")
 
 epochObj :: Int -> Epoch -> Aeson.Value

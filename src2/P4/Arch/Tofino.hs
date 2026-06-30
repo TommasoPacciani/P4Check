@@ -59,7 +59,9 @@ import Runtime.Value
   ( Value(..), OutCopy(..), PacketPath(..), Packet(..), EmittedPacket(..) )
 import Runtime.Value.Conversion (someBVEqInt, serializeValueBV, intToSomeBV, someBVToInteger)
 import Runtime.Ops (someBVWidth, toIdent)
-import Runtime.Checksum (hashBitsByAlgo)
+import Runtime.Checksum
+  ( hashBitsByAlgo, getChecksumObject, putChecksumObject
+  , checksumAdd, checksumSubtract, checksumResult, checksumVerify, checksumUpdate )
 import Runtime.Fresh (freshDefinedValueFromType, defaultValueFromType)
 import Runtime.BinOp (evalBinOp)
 import Runtime.Packet (emittedPacketCursor, canRead, readPacketValueWithVarbit_, cursorAdd)
@@ -302,12 +304,33 @@ instance EvalArchExt TnaExt where
     -- Per-object state/compute externs — deferred to their owning slice (loud,
     -- never a silent no-op). The result width and per-object config are not yet
     -- threaded for these.
-    TnaChecksumAdd{}                   -> defer "T4" "Checksum.add"
-    TnaChecksumSubtract{}              -> defer "T4" "Checksum.subtract"
-    TnaChecksumSubtractAllAndDeposit{} -> defer "T4" "Checksum.subtract_all_and_deposit"
-    TnaChecksumGet{}                   -> defer "T4" "Checksum.get"
-    TnaChecksumVerify{}                -> defer "T4" "Checksum.verify"
-    TnaChecksumUpdate{}                -> defer "T4" "Checksum.update"
+    -- T4-A/B Checksum (incremental one's-complement csum16 object): a per-packet
+    -- accumulator keyed by the receiver 'ObjectId' (auto-reset per packet via the
+    -- local-extern store). @add@/@subtract@ fold a field list in/out; @get@ returns
+    -- the calculated checksum (complement of the running sum, RFC 1624); @verify@
+    -- is (complemented sum == 0); @update@ folds data and returns the checksum
+    -- one-shot (@zeros_as_ones@ encodes a zero result as all-ones). Same kernel the
+    -- v1model/PSA checksum externs use.
+    TnaChecksumAdd ref d -> do
+      oid  <- oidOf ref
+      v    <- evalExpr d
+      obj' <- checksumAdd v =<< getChecksumObject oid
+      putChecksumObject oid obj'
+      mrgReturn VVoid
+    TnaChecksumSubtract ref d -> do
+      oid  <- oidOf ref
+      v    <- evalExpr d
+      obj' <- checksumSubtract v =<< getChecksumObject oid
+      putChecksumObject oid obj'
+      mrgReturn VVoid
+    TnaChecksumGet ref    -> oidOf ref >>= fmap (checksumResult @mode) . getChecksumObject
+    TnaChecksumVerify ref -> oidOf ref >>= getChecksumObject >>= checksumVerify
+    TnaChecksumUpdate ref d z -> do
+      oid <- oidOf ref
+      v   <- evalExpr d
+      obj <- getChecksumObject oid
+      checksumUpdate v z obj
+    TnaChecksumSubtractAllAndDeposit{} -> defer "T4-C" "Checksum.subtract_all_and_deposit"
     -- Hash<W>(algo).get(data): shared CRC/checksum kernel, fit to W (uninterpreted
     -- in symbolic mode). The shared hash kernel T2-A/T5-C member-hashing consume.
     TnaHashGet algo w dataE -> do
@@ -341,7 +364,7 @@ instance EvalArchExt TnaExt where
       U.withMode @mode
         (interpError "Tofino MathUnit.execute: fixed-point interpolation not modeled (symbolic-only over-approximation)")
         (let f = ssym (toIdent ("tna.mathunit." ++ show oid)) :: SymInteger -~> SymInteger
-         in mrgReturn (VBits (toSym True) (intToSomeBV @mode (fromIntegral w) (f # someBVToInteger @mode xb))))
+         in mrgReturn (VBits (toSym True) (intToSomeBV @mode w (f # someBVToInteger @mode xb))))
 
     -- T3-E RegisterParam.read(): the control-plane-configured constant of type T,
     -- one per instance. A defined value keyed deterministically by the object id,
@@ -350,7 +373,7 @@ instance EvalArchExt TnaExt where
     TnaRegisterParamRead ref ty -> do
       oid <- oidOf ref
       freshDefinedValueFromType @mode
-        (\n -> mrgReturn (toIdent ("tna.regparam." ++ show oid ++ "." ++ n)))
+        (\n -> pure (toIdent ("tna.regparam." ++ show oid ++ "." ++ n)))
         "tna.regparam" ty
     TnaMirrorEmit{}          -> defer "T2" "Mirror.emit"
     TnaResubmitEmit{}        -> defer "T2" "Resubmit.emit"

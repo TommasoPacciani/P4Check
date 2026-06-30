@@ -27,6 +27,7 @@ import CLI
   , ltlFileArg
   , modelOption
   , p4FileArg
+  , Backend (..)
   )
 import Frontend (feError, jsonFrontend, runFrontend, textFrontend)
 import Session (mkSession)
@@ -35,7 +36,7 @@ main :: IO ()
 main = do
   (p4File, ltlFile, includeDirs, model, repl) <- execParser opts
   let fe = if repl then textFrontend else jsonFrontend
-  loadVerifyReplay NativeLtl includeDirs p4File ltlFile model >>= \case
+  loadVerifyReplay SolverBackend NativeLtl includeDirs p4File ltlFile model >>= \case
     Left err -> mapM_ putStrLn (feError fe err)
     Right lr -> runFrontend fe (lrVerdict lr) (mkSession p4File (lrSrc lr) (lrEpochs lr))
 

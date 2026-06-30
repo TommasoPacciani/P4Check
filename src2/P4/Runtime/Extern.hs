@@ -232,8 +232,7 @@ meterCellFields :: forall mode. EvalConfig mode
 meterCellFields = \case
   VStruct [ ("tc", VInteger _ tc), ("tp", VInteger _ tp)
           , ("last", VInteger _ l), ("color", VInteger _ c) ] -> mrgReturn (tc, tp, l, c)
-  other -> interpError ("meter execute: meter cell shape does not match $meter_bucket"
-                       ++ seq other "")
+  _ -> interpError "meter execute: meter cell shape does not match $meter_bucket"
 
 -- | One marker step over the bucket integers, dispatched on the configured
 -- algorithm. @last = 0@ is the never-refilled sentinel: the first configured
@@ -248,8 +247,8 @@ meterStepCell params preColor now demand (tc, tx, lastT) =
       elapsed        = now - lastT
       -- A bucket refills at its rate up to its cap; an unrefilled meter starts full.
       refill cap rate cur =
-        mrgIf @mode firstTime cap
-          (let x = cur + rate * elapsed in mrgIf @mode (x U..>= cap) cap x)
+        U.symIte @mode firstTime cap
+          (let x = cur + rate * elapsed in U.symIte @mode (x U..>= cap) cap x)
   in case params of
        TrTCMParams cir cbs pir pbs ->                          -- RFC 2698
          let tc' = refill cbs cir tc
@@ -259,10 +258,10 @@ meterStepCell params preColor now demand (tc, tx, lastT) =
        SrTCMParams cir cbs ebs ->                              -- RFC 2697
          let add      = cir * elapsed
              filled   = tc + add
-             overflow = mrgIf @mode (filled U..>= cbs) (filled - cbs) (i 0)
-             tc'      = mrgIf @mode firstTime cbs (mrgIf @mode (filled U..>= cbs) cbs filled)
+             overflow = U.symIte @mode (filled U..>= cbs) (filled - cbs) (i 0)
+             tc'      = U.symIte @mode firstTime cbs (U.symIte @mode (filled U..>= cbs) cbs filled)
              teFilled = tx + overflow
-             te'      = mrgIf @mode firstTime ebs (mrgIf @mode (teFilled U..>= ebs) ebs teFilled)
+             te'      = U.symIte @mode firstTime ebs (U.symIte @mode (teFilled U..>= ebs) ebs teFilled)
              (ord, tcF, teF) = classifySrTCM @mode preColor demand (tc', te')
          in (ord, tcF, teF, now)
 
@@ -276,9 +275,9 @@ classifyTrTCM preColor b (tc, tp) =
   let i n      = toSym (n :: Integer) :: GetInteger mode
       isRed    = (if preColor == Red    then toSym True else toSym False) .|| (tp U..< b)
       isYellow = symNot isRed .&& ((if preColor >= Yellow then toSym True else toSym False) .|| (tc U..< b))
-      tpF      = mrgIf @mode isRed tp (tp - b)
-      tcF      = mrgIf @mode (isRed .|| isYellow) tc (tc - b)
-      ord      = mrgIf @mode isRed (i 2) (mrgIf @mode isYellow (i 1) (i 0))
+      tpF      = U.symIte @mode isRed tp (tp - b)
+      tcF      = U.symIte @mode (isRed .|| isYellow) tc (tc - b)
+      ord      = U.symIte @mode isRed (i 2) (U.symIte @mode isYellow (i 1) (i 0))
   in (ord, tcF, tpF)
 
 -- | RFC 2697 single-rate marker. Green needs the committed bucket; Yellow needs
@@ -291,9 +290,9 @@ classifySrTCM preColor b (tc, te) =
   let i n       = toSym (n :: Integer) :: GetInteger mode
       canGreen  = (if preColor == Green  then toSym True else toSym False) .&& (tc U..>= b)
       canYellow = symNot canGreen .&& (if preColor <= Yellow then toSym True else toSym False) .&& (te U..>= b)
-      tcF       = mrgIf @mode canGreen  (tc - b) tc
-      teF       = mrgIf @mode canYellow (te - b) te
-      ord       = mrgIf @mode canGreen (i 0) (mrgIf @mode canYellow (i 1) (i 2))
+      tcF       = U.symIte @mode canGreen  (tc - b) tc
+      teF       = U.symIte @mode canYellow (te - b) te
+      ord       = U.symIte @mode canGreen (i 0) (U.symIte @mode canYellow (i 1) (i 2))
   in (ord, tcF, teF)
 
 directMeterRead :: forall mode. EvalConfig mode

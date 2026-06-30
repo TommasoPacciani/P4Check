@@ -49,7 +49,7 @@ import Foundation.Type
   ( ExprTy(..), InterpError(AssumptionViolated), P4Error(..), P4ErrorName(..)
   , VType(..), ValType )
 import Runtime.Value (Header(..), Value(..), conjoinLeafDef)
-import Runtime.Value.Conversion (someBVToInteger, vBitsToSymInteger)
+import Runtime.Value.Conversion (someBVToInteger, vBitsToSymInteger, intToSomeBV)
 import qualified Runtime.ValueOps as VO
 
 -- | Read a variable's value by unshredding its store cell (the P3 inverse of
@@ -448,23 +448,23 @@ meterColorWidth = \case
 -- @*_MeterColor_t@) maps each ordinal to the enum member's value by name; a bare
 -- @bit<W>@ result (v1model @execute_meter@) carries the ordinal directly. The
 -- code is widened to the result type's width.
-meterColorValue :: forall mode. EvalConfig mode
-                => ExprTy -> GetInteger mode -> EvalI mode (Value mode)
+meterColorValue :: forall mode. EvalCStep mode
+                => ExprTy -> U.GetInteger mode -> EvalI mode (Value mode)
 meterColorValue ty ord = do
   w    <- meterColorWidth ty
   code <- case ty of
     TVal (TEnum _ members _) ->
       let memberCode nm = maybe (interpError ("Eval: meter result enum has no '" ++ nm ++ "' member"))
-                                (\v -> mrgReturn (toSym v :: GetInteger mode))
+                                (\v -> mrgReturn (toSym v :: U.GetInteger mode))
                                 (lookup nm members)
       in do g <- memberCode "GREEN"
             y <- memberCode "YELLOW"
             r <- memberCode "RED"
-            mrgReturn (U.mrgIf @mode (ord U..== litI 0) g (U.mrgIf @mode (ord U..== litI 1) y r))
+            mrgReturn (U.symIte @mode (ord U..== litI 0) g (U.symIte @mode (ord U..== litI 1) y r))
     TVal (TBits _) -> mrgReturn ord
     t              -> interpError ("Eval: meter result type must be bit<W> or a bit-backed enum, got: " ++ show t)
   mrgReturn (VBits (toSym True) (intToSomeBV @mode (toInteger w) code))
-  where litI n = toSym (n :: Integer) :: GetInteger mode
+  where litI n = toSym (n :: Integer) :: U.GetInteger mode
 
 -- | The value type carried by a node annotation. Table keys, params, and other
 -- value positions are value-typed by elaboration; a non-value here is a broken
