@@ -105,7 +105,7 @@ stfToControlPlaneInput stf = emptyControlPlaneInput
     stfReplication :: ReplicationConfig
     stfReplication = ReplicationConfig
       { replMcastGroups    = [ (g, groupReplicas g) | STF.McMgrpCreate g <- mcCmds ]
-      , replMirrorSessions = [ (STF.meSession e, MirrorSession [Replica 0 (STF.mePort e) 0] Nothing False)
+      , replMirrorSessions = [ (STF.meSession e, MirrorSession [Replica 0 (STF.mePort e) 0 Nothing Nothing] Nothing False)
                              | e <- STF.stfMirroringEntries stf ]
       , replMirrorMcGroups = [ (STF.mmeSession e, STF.mmeGroup e) | e <- STF.stfMirrorMcCmds stf ]
       }
@@ -113,7 +113,7 @@ stfToControlPlaneInput stf = emptyControlPlaneInput
         mcCmds = STF.stfMulticastCmds stf
         nodes  = zip [0 :: Integer ..] [ (rid, ports) | STF.McNodeCreate rid ports <- mcCmds ]
         groupReplicas g =
-          concat [ [ Replica rid p 0 | p <- ports ]
+          concat [ [ Replica rid p 0 Nothing Nothing | p <- ports ]
                  | STF.McNodeAssociate g' h <- mcCmds, g' == g
                  , Just (rid, ports) <- [lookup h nodes] ]
 

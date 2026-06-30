@@ -26,12 +26,13 @@ import Runtime.Checksum
 import Runtime.Ops (toIdent, someBVWidth)
 import Runtime.Packet (emittedPacketCursor)
 import Runtime.Fresh (freshDefinedValueFromType)
+import Runtime.Cast (castValue)
 import Runtime.Context (currentControlPlaneInput, currentStaticEnv)
 import Foundation.Stateful (CounterRepr(..), MeterMode(..))
 import Runtime.Monad (mrgModify', get, put, localEvalContext, askEvalContext, throwRealError)
 import Runtime.Env
   ( EvalCStep, EvalI, interpError, RuntimeState, rtPacket
-  , rtPersistentState, ecSymbolNamespace, ecRunConfig, rcRecircBound
+  , rtPersistentState, ecSymbolNamespace, ecRunConfig, rcRecircBound, ecTime
   , cpiReplication, replMcastGroups, replMirrorSessions, replMirrorMcGroups
   , Replica(..), MirrorSession(..), scTarget
   , ecStatic, scObjectGraph, objectIdOf )
@@ -47,7 +48,7 @@ import Eval (EvalArchExt(..), evalExpr, assignLValue, readVarCell)
 import Arch.Model
   ( ArchDriver(..), StageNode(..), runStage
   , readBusField, setBusField, busFieldBV, seedDeparseBuffer, getEmitted, bvOfWidth
-  , staticallyDead, snapshotPreserved, restorePreserved, seedMetaFields, recordParserError )
+  , staticallyDead, snapshotPreserved, restorePreserved, seedMetaFields, recordParserError, assume )
 import Runtime.Target (asMetaSchema, tmArch, MetaBus(..), MetaField(..), FieldFill(..))
 import Runtime.ArchState (PreservedMeta(..), emptyPreservedMeta)
 import Data.Proxy (Proxy(..))
@@ -330,8 +331,10 @@ instance ArchDriver PsaExt where
   -- (only 'class_of_service' rides through). Each re-entry (resubmit / recirculate
   -- / clone) shares one 'rcRecircBound'; exceeding it is a loud error gated by the
   -- live path. Per-cycle metadata is re-seeded (packet_path code, fresh inputs);
-  -- timestamps are fresh-symbolic with an intra-packet monotonic assume (egress ≥
-  -- ingress, recirculate ≥ prior) pruned through the 'AssumptionViolated' channel.
+  -- the clock instant is threaded from the arrival time, advancing by a
+  -- non-negative residence delay at each egress/recirculate boundary, so the
+  -- timestamps are monotone (egress ≥ ingress, recirculate ≥ prior) by
+  -- construction.
   adDrivePipeline :: forall mode. EvalCStep mode
                   => Proxy PsaExt -> [StageNode] -> [(P4.Name, Int)]
                   -> EvalI mode [OutCopy mode]
@@ -371,13 +374,12 @@ instance ArchDriver PsaExt where
           -- guards on the same fixed vector, their states merged on 'resubmit'.
           drive :: Int -> Packet mode -> Integer -> Maybe (U.GetSomeWordN mode)
                 -> U.GetInteger mode -> U.GetBool mode -> PreservedMeta mode -> EvalI mode [OutCopy mode]
-          drive depth pkt path portOverride lastTs present pmeta
+          drive depth pkt path portOverride nowTs present pmeta
             | staticallyDead present = mrgReturn []
             | depth > cap = runGuarded present
                               (interpError "ArchDriver PsaExt: re-entry bound exceeded")
                             >> mrgReturn []
             | otherwise = do
-                (tsV, tsI) <- allocTs busIngIn "ingress_timestamp"
                 runGuarded present $ do
                   reentryReset orig
                   restorePreserved pmeta
@@ -392,9 +394,10 @@ instance ArchDriver PsaExt where
                         portOverride
                   setPath   busIngParserIn path
                   setPath   busIngIn path
-                  setBusField busIngIn "ingress_timestamp" tsV
-                  U.mrgIf @mode (tsI U..< lastTs)
-                    (throwRealError (Right AssumptionViolated)) (mrgReturn ())
+                  -- The ingress instant is the clock value entering this pass (the
+                  -- arrival time on the first pass; the prior egress instant on a
+                  -- recirculation), so the timestamp honours the clock thread.
+                  setTs busIngIn "ingress_timestamp" nowTs
                   _ <- runStage ip
                   adParserDisposition (Proxy @PsaExt) busIngIn
                   runStage ig >> mrgReturn ()
@@ -413,14 +416,14 @@ instance ArchDriver PsaExt where
                     resubG  = present .&& symNot dropI .&& resub
                     cloneIG = present .&& cloneI            -- psa_clone_i2e = istd.clone (independent of drop/resubmit)
                 -- clone I2E (independent): copies of the ingress-emitted packet to egress.
-                i2eOuts <- cloneFanout postIngress cloneIG sessV epIngress pathCloneI2E cosV tsI (depth + 1)
+                i2eOuts <- cloneFanout postIngress cloneIG sessV epIngress pathCloneI2E cosV nowTs (depth + 1)
                 -- resubmit XOR normal forwarding (mutually exclusive on the same vector).
                 put postIngress
                 pmResub   <- snapshotPreserved [ (resubBus, []) ]
-                resubOuts <- drive (depth + 1) pkt pathResubmit portOverride tsI resubG pmResub
+                resubOuts <- drive (depth + 1) pkt pathResubmit portOverride nowTs resubG pmResub
                 sResub <- get
                 put postIngress
-                fwdOuts <- forward postIngress depth normalG mgBV egPortBV epIngress cosV tsI
+                fwdOuts <- forward postIngress depth normalG mgBV egPortBV epIngress cosV nowTs
                 sFwd <- get
                 U.mrgIf @mode resub (put sResub) (put sFwd)
                 mrgReturn (i2eOuts ++ resubOuts ++ fwdOuts)
@@ -430,13 +433,13 @@ instance ArchDriver PsaExt where
           forward :: RuntimeState mode -> Int -> U.GetBool mode -> U.GetSomeWordN mode
                   -> U.GetSomeWordN mode -> EmittedPacket mode -> Value mode
                   -> U.GetInteger mode -> EvalI mode [OutCopy mode]
-          forward base depth normalG mgBV egPortBV epIngress cosV lastTs = do
+          forward base depth normalG mgBV egPortBV epIngress cosV nowTs = do
             cp <- currentControlPlaneInput @mode
             let unicastG = normalG .&& someBVEqInt @mode mgBV 0
-            uni <- runEgress base depth unicastG egPortBV pathUnicast 0 cosV lastTs epIngress
+            uni <- runEgress base depth unicastG egPortBV pathUnicast 0 cosV nowTs epIngress
             mcasts <- sequence
               [ runEgress base depth (normalG .&& someBVEqInt @mode mgBV (fromInteger gid))
-                          (bvOfWidth wPort (repPort r)) pathMulticast (repRid r) cosV lastTs epIngress
+                          (bvOfWidth wPort (repPort r)) pathMulticast (repRid r) cosV nowTs epIngress
               | (gid, reps) <- replMcastGroups (cpiReplication cp), r <- reps ]
             mrgReturn (uni ++ concat mcasts)
 
@@ -448,14 +451,17 @@ instance ArchDriver PsaExt where
           runEgress :: RuntimeState mode -> Int -> U.GetBool mode -> U.GetSomeWordN mode
                     -> Integer -> Integer -> Value mode -> U.GetInteger mode
                     -> EmittedPacket mode -> EvalI mode [OutCopy mode]
-          runEgress base depth present egPort path instanceId cosV lastTs inEp
+          runEgress base depth present egPort path instanceId cosV nowTs inEp
             | staticallyDead present = mrgReturn []
             | depth > cap = runGuarded present
                               (interpError "ArchDriver PsaExt: re-entry bound exceeded (egress)")
                             >> mrgReturn []
             | otherwise = nsLocal ("egress.p" ++ show path ++ ".i" ++ show instanceId) $ do
                 put base
-                (egTsV, egTsI) <- allocTs busEgrIn "egress_timestamp"
+                -- The egress instant is the ingress instant plus a non-negative
+                -- residence (queueing) delay: zero delay in 'C, a fresh delay in
+                -- 'S, so the egress timestamp is at/after ingress by construction.
+                egTs <- advanceTs busEgrIn "egress_timestamp" nowTs
                 runGuarded present $ do
                   mrgModify' @mode (\c -> c { rtPacket = packetOf inEp })
                   resetEgressOutputMeta
@@ -466,9 +472,7 @@ instance ArchDriver PsaExt where
                   setBitsBV busEgrIn "egress_port" egPort
                   setPath   busEgrIn path
                   setBitsN  busEgrIn "instance" instanceId
-                  setBusField busEgrIn "egress_timestamp" egTsV
-                  U.mrgIf @mode (egTsI U..< lastTs)
-                    (throwRealError (Right AssumptionViolated)) (mrgReturn ())
+                  setTs busEgrIn "egress_timestamp" egTs
                   setBitsBV busEgrDeparseIn "egress_port" egPort
                   _ <- runStage ep
                   adParserDisposition (Proxy @PsaExt) busEgrIn
@@ -485,10 +489,10 @@ instance ArchDriver PsaExt where
                     e2eG    = present .&& cloneE          -- psa_clone_e2e = ostd.clone
                 pmRecirc   <- snapshotPreserved [ (recircBus, []) ]
                 recircOuts <- drive (depth + 1) (packetOf epEgress) pathRecirculate
-                                    (Just (bvOfWidth wPort portRecirculate)) egTsI recircG pmRecirc
+                                    (Just (bvOfWidth wPort portRecirculate)) egTs recircG pmRecirc
                 sRecirc <- get
                 put postE
-                e2eOuts <- cloneFanout postE e2eG sessE epEgress pathCloneE2E cosV egTsI (depth + 1)
+                e2eOuts <- cloneFanout postE e2eG sessE epEgress pathCloneE2E cosV egTs (depth + 1)
                 sE2e <- get
                 put postE
                 runGuarded recircG (put sRecirc)
@@ -508,23 +512,22 @@ instance ArchDriver PsaExt where
           cloneFanout :: RuntimeState mode -> U.GetBool mode -> Value mode
                       -> EmittedPacket mode -> Integer -> Value mode -> U.GetInteger mode
                       -> Int -> EvalI mode [OutCopy mode]
-          cloneFanout base active sessV inEp path cosV lastTs depth = do
+          cloneFanout base active sessV inEp path cosV nowTs depth = do
             cp <- currentControlPlaneInput @mode
             sessI <- vBitsToSymInteger @mode sessV
             mcOuts <- sequence
               [ runEgress base depth (active .&& (sessI U..== fromInteger s))
-                          (bvOfWidth wPort (repPort r)) path (repRid r) cosV lastTs inEp
+                          (bvOfWidth wPort (repPort r)) path (repRid r) cosV nowTs inEp
               | (s, gid) <- replMirrorMcGroups (cpiReplication cp)
               , r <- maybe [] id (lookup gid (replMcastGroups (cpiReplication cp))) ]
             spOuts <- sequence
               [ runEgress base depth (active .&& (sessI U..== fromInteger s))
-                          (bvOfWidth wPort (repPort r)) path (repRid r) cosV lastTs inEp
+                          (bvOfWidth wPort (repPort r)) path (repRid r) cosV nowTs inEp
               | (s, sess) <- replMirrorSessions (cpiReplication cp), r <- msReplicas sess ]
             mrgReturn (concat mcOuts ++ concat spOuts)
 
-          zeroTs :: U.GetInteger mode
-          zeroTs = U.withMode @mode (0 :: Integer) (con (0 :: Integer))
-        drive 0 (rtPacket orig) pathNormal Nothing zeroTs trueB emptyPreservedMeta
+        now0 <- ecTime <$> askEvalContext @mode
+        drive 0 (rtPacket orig) pathNormal Nothing now0 trueB emptyPreservedMeta
       _ -> interpError
         "ArchDriver PsaExt: expected main = PSA_Switch(IngressPipeline(p,c,d), \
         \PacketReplicationEngine(), EgressPipeline(p,c,d), BufferingQueueingEngine())"
@@ -607,8 +610,8 @@ instance ArchDriver PsaExt where
           (fs : _) -> pure fs
           []       -> interpError ("ArchDriver PsaExt: " ++ bus ++ " schema missing from the arch model")
       -- Seed the architecture INPUT fields of a bus (FromPort/FromInput/Derived);
-      -- the FreshSymbolic timestamps are excluded (the schedule mints them via
-      -- 'allocTs', adding the cross-pass monotonic assume).
+      -- the timestamps are excluded (the schedule sets them from the threaded
+      -- clock instant via 'setTs'/'advanceTs').
       seedInputs :: P4.Name -> EvalI mode ()
       seedInputs bus = do
         fs <- psaSchema bus
@@ -650,12 +653,23 @@ instance ArchDriver PsaExt where
       -- Allocate a fresh defined-symbolic value of a bit field's type plus its
       -- integer view (for the monotonic-timestamp assume); the caller commits it to
       -- the bus and prunes non-monotonic paths under the present guard.
-      allocTs :: String -> String -> EvalI mode (Value mode, U.GetInteger mode)
-      allocTs bus fn = do
-        w  <- fieldWidth bus fn
-        v  <- freshDefinedValueFromType @mode (\nm -> toIdent <$> freshString nm) (bus ++ "." ++ fn) (TBits (fromIntegral w))
-        ti <- vBitsToSymInteger @mode v
-        mrgReturn (v, ti)
+      -- Set a timestamp field to a clock instant, cast to the field's bit width.
+      setTs :: String -> String -> U.GetInteger mode -> EvalI mode ()
+      setTs bus fn t = do
+        w <- fieldWidth bus fn
+        castValue (VInteger (toSym True) t) (TBits (fromIntegral w)) >>= setBusField bus fn
+      -- Advance the threaded clock instant across a timing boundary by a
+      -- non-negative residence delay: 'C adds zero (no modeled queueing), 'S adds
+      -- a fresh delay (sized to the field width) assumed >= 0, so the resulting
+      -- instant is at/after the entry instant by construction.
+      advanceTs :: String -> String -> U.GetInteger mode -> EvalI mode (U.GetInteger mode)
+      advanceTs bus fn now = U.withMode @mode
+        (mrgReturn now)
+        (do w  <- fieldWidth bus fn
+            dv <- freshDefinedValueFromType @mode (\nm -> toIdent <$> freshString nm) (bus ++ "." ++ fn ++ ".delay") (TBits (fromIntegral w))
+            d  <- vBitsToSymInteger @mode dv
+            assume (d U..>= 0)
+            mrgReturn (now + d))
 
       runGuarded :: U.GetBool mode -> EvalI mode () -> EvalI mode ()
       runGuarded p act = U.mrgIf @mode p act (mrgReturn ())

@@ -54,8 +54,9 @@ import Runtime.Env
   ( EvalCStep, EvalI, interpError, rtArchState, rtPacket, scTarget
   , objectIdOf, scObjectGraph, scObjectInits, odBoundRegister
   , rtLocalExternState, unLocalExternState, csumDeposit, scAfterExtract, ecStatic
-  , EvalContext, LocalExternObject(..), ChecksumDepositTarget(..) )
-import Runtime.Context (currentStaticEnv)
+  , EvalContext, LocalExternObject(..), ChecksumDepositTarget(..)
+  , cpiReplication, replMcastGroups, repRid, repPort, repL1Excl, repL2Excl )
+import Runtime.Context (currentStaticEnv, currentControlPlaneInput)
 import Runtime.Value
   ( Value(..), OutCopy(..), PacketPath(..), Packet(..), EmittedPacket(..) )
 import Runtime.Value.Conversion (someBVEqInt, serializeValueBV, intToSomeBV, someBVToInteger)
@@ -71,7 +72,7 @@ import Runtime.Target (asMetaSchema, asPortMetadataSize, tmArch, MetaBus(..))
 import Arch.Model
   ( ArchDriver(..), StageNode(..), runStage, seedDeparseBuffer, getEmitted
   , seedMetaFields, setBusField, busFieldBV, bvOfWidth, setBusValid, staticallyDead )
-import Grisette (mrgReturn, toSym, symNot, (.&&), bvSelect, bvConcat, bvZext, freshString, SymInteger, ssym, (#), type (-~>))
+import Grisette (mrgReturn, toSym, symNot, (.&&), (.||), bvSelect, bvConcat, bvZext, freshString, SymInteger, ssym, (#), type (-~>))
 import qualified Grisette.Unified as U
 import qualified Runtime.ArchState as AS
 import Text.Megaparsec.Pos (initialPos)
@@ -560,15 +561,22 @@ driveTna stages emitBounds = case leaves stages of
     postIngress <- get
     portBV    <- busFieldBV busIgForTm    "ucast_egress_port"
     igDropCtl <- busFieldBV busIgForDprsr "drop_ctl"
+    mgA       <- busFieldBV busIgForTm    "mcast_grp_a"
+    mgB       <- busFieldBV busIgForTm    "mcast_grp_b"
+    l1Excl    <- busFieldBV busIgForTm    "level1_exclusion_id"
+    l2Excl    <- busFieldBV busIgForTm    "level2_exclusion_id"
+    repl      <- cpiReplication <$> currentControlPlaneInput @mode
     -- One egress pass per replica. Reset to the post-ingress base so copies are
     -- independent, re-parse the ingress-emitted bytes with egress_intrinsic_metadata_t
-    -- prepended (egress_port for this copy; no phase-0 at egress), run egress, and
-    -- build the OutCopy gated by the caller's forwarding guard ∧ ¬egress-drop
-    -- (drop_ctl[0]). Unicast is the single copy gated by ¬ingress-drop; multicast /
-    -- copy-to-cpu add more calls (T2-B/C).
-    let runEgress :: U.GetBool mode -> U.GetSomeWordN mode -> PacketPath
-                  -> Maybe (U.GetSomeWordN mode) -> EvalI mode [OutCopy mode]
-        runEgress present egPort path inst
+    -- prepended (egress_port + per-replica egress_rid/egress_rid_first for this copy;
+    -- no phase-0 at egress), run egress, and build the OutCopy gated by the caller's
+    -- forwarding guard ∧ ¬egress-drop (drop_ctl[0]). @repInfo@ is @Just (rid, first)@
+    -- for a replicated copy (sets egress_rid + egress_rid_first, ocInstance = rid) and
+    -- 'Nothing' for unicast (no egress_rid, ocInstance = 'Nothing').
+    let igNotDrop = symNot (droppedBy igDropCtl)
+        runEgress :: U.GetBool mode -> U.GetSomeWordN mode -> PacketPath
+                  -> Maybe (Integer, Bool) -> EvalI mode [OutCopy mode]
+        runEgress present egPort path repInfo
           | staticallyDead present = mrgReturn []
           | otherwise = do
               put postIngress
@@ -576,6 +584,13 @@ driveTna stages emitBounds = case leaves stages of
               setBusValid busEgMd
               seedBus busEgMd
               setBusField busEgMd "egress_port" (VBits (toSym True) egPort)
+              case repInfo of
+                Just (rid, first) -> do
+                  setBusField busEgMd "egress_rid"
+                    (VBits (toSym True) (bvOfWidth 16 rid))
+                  setBusField busEgMd "egress_rid_first"
+                    (VBits (toSym True) (bvOfWidth 1 (if first then 1 else 0)))
+                Nothing -> mrgReturn ()
               egPfx <- intrinsicBV busEgMd
               prependBits egPfx
               mapM_ seedBus [ busEgFromPrsr, busEgForDprsr, busEgForOport ]
@@ -586,8 +601,32 @@ driveTna stages emitBounds = case leaves stages of
               epEgress  <- getEmitted
               egDropCtl <- busFieldBV busEgForDprsr "drop_ctl"
               mrgReturn [ OutCopy (present .&& symNot (droppedBy egDropCtl))
-                                  (Just egPort) epEgress path inst Nothing ]
-    runEgress (symNot (droppedBy igDropCtl)) portBV PNormalUnicast Nothing
+                                  (Just egPort) epEgress path
+                                  ((\(rid, _) -> bvOfWidth 16 rid) <$> repInfo) Nothing ]
+        -- Unicast: forwarded to ucast_egress_port when no multicast group is
+        -- selected (mcast_grp_a = mcast_grp_b = 0) and not ingress-dropped.
+        noMcast = someBVEqInt @mode mgA 0 .&& someBVEqInt @mode mgB 0
+        -- PRE multicast fan-out: a config-fixed slot per (group, replica) over
+        -- replMcastGroups (static unfold, merge-law safe). A replica is live when
+        -- either group selector (mcast_grp_a/b) names its group AND it survives
+        -- two-level exclusion pruning (its node's l1/l2 exclusion id ≠ the packet's
+        -- level1/2_exclusion_id). egress_rid carries the replica rid; egress_rid_first
+        -- marks the first copy of each rid across the fan-out.
+        mcPairs = [ (gid, r) | (gid, reps) <- replMcastGroups repl, r <- reps ]
+        firsts  = let go _ [] = []
+                      go seen ((_, r) : xs) = (repRid r `notElem` seen) : go (repRid r : seen) xs
+                  in go ([] :: [Integer]) mcPairs
+        mcGuard gid r =
+          foldl (.&&)
+            (igNotDrop .&& (someBVEqInt @mode mgA gid .|| someBVEqInt @mode mgB gid))
+            (  [ symNot (someBVEqInt @mode l1Excl x) | Just x <- [repL1Excl r] ]
+            ++ [ symNot (someBVEqInt @mode l2Excl x) | Just x <- [repL2Excl r] ] )
+    uni <- runEgress (igNotDrop .&& noMcast) portBV PNormalUnicast Nothing
+    mcs <- sequence
+             [ runEgress (mcGuard gid r) (bvOfWidth 9 (repPort r)) PNormalMulticast
+                         (Just (repRid r, first))
+             | ((gid, r), first) <- zip mcPairs firsts ]
+    mrgReturn (uni ++ concat mcs)
   _ -> interpError
     "ArchDriver TnaExt: expected a single Pipeline(ingress_parser, ingress, \
     \ingress_deparser, egress_parser, egress, egress_deparser) - multi-pipe \

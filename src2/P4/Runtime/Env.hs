@@ -1445,11 +1445,17 @@ lookupMeterConfig sid = do
 
 -- | A single replication target: one copy to a port with its replica id and
 -- class-of-service. Backs both multicast-group members and clone/mirror-session
--- members (a clone session fans out exactly like a multicast group).
+-- members (a clone session fans out exactly like a multicast group). For TNA PRE
+-- two-level pruning, a replica also carries its node's level-1 and level-2
+-- exclusion ids ('Nothing' for architectures without exclusion pruning, e.g.
+-- v1model/PSA): a copy is pruned when its node's id equals the packet's
+-- @level1_exclusion_id@ / @level2_exclusion_id@.
 data Replica = Replica
-  { repRid  :: Integer   -- ^ egress replica id (v1model @egress_rid@ / PSA @EgressInstance_t@)
-  , repPort :: Integer   -- ^ egress port for this copy
-  , repCoS  :: Integer   -- ^ class-of-service for this copy
+  { repRid    :: Integer        -- ^ egress replica id (v1model @egress_rid@ / PSA @EgressInstance_t@)
+  , repPort   :: Integer        -- ^ egress port for this copy
+  , repCoS    :: Integer        -- ^ class-of-service for this copy
+  , repL1Excl :: Maybe Integer  -- ^ TNA PRE level-1 node exclusion id (pruned iff it equals @level1_exclusion_id@)
+  , repL2Excl :: Maybe Integer  -- ^ TNA PRE level-2 node exclusion id (pruned iff it equals @level2_exclusion_id@)
   }
   deriving (Eq, Show)
 

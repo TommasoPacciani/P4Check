@@ -558,6 +558,8 @@ tnaMetaSchema =
       , MetaField "egress_qid"           (TBits 5)  FreshSymbolic               Nothing
       , MetaField "egress_cos"           (TBits 3)  FreshSymbolic               Nothing
       , MetaField "deflection_flag"      (TBits 1)  FreshSymbolic               Nothing
+      , MetaField "egress_rid"           (TBits 16) LeaveUndefined              Nothing
+      , MetaField "egress_rid_first"     (TBits 1)  LeaveUndefined              Nothing
       , MetaField "pkt_length"           (TBits 16) (Derived PacketLengthBytes) Nothing
       ]
   , MetaBus "egress_intrinsic_metadata_from_parser_t"

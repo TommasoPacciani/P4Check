@@ -19,6 +19,10 @@ module Verify.Core.Term
   , SomeTerm (..)
   , sortOf
   , someSort
+    -- * Traversal
+  , foldTerm
+  , freeVars
+  , kindsIn
     -- * Construction errors
   , TermError (..)
     -- * Smart constructors
@@ -34,6 +38,8 @@ module Verify.Core.Term
 
 import Data.Bits (bit)
 import Data.Hashable (Hashable)
+import Data.Set (Set)
+import qualified Data.Set as Set
 
 --------------------------------------------------------------------------------
 -- Sorts
@@ -186,6 +192,76 @@ arrSorts :: Term 'ArrK -> (Sort, Sort)
 arrSorts t = case sortOf t of
   TArray ix el -> (ix, el)
   s -> error ("Verify.Core.Term.arrSorts: non-array sort " <> show s)
+
+--------------------------------------------------------------------------------
+-- Traversal
+--------------------------------------------------------------------------------
+
+-- | Bottom-up monoidal fold: combine @f@ applied at this node with @f@ applied
+-- at every (transitive) subterm. The single structural recursion the term
+-- collectors share.
+foldTerm :: Monoid m => (forall j. Term j -> m) -> Term k -> m
+foldTerm f = go
+  where
+    go :: forall i. Term i -> m
+    go t = f t <> children t
+    children :: forall i. Term i -> m
+    children = \case
+      EBool{}        -> mempty
+      ENot a         -> go a
+      EAnd a b       -> go a <> go b
+      EOr a b        -> go a <> go b
+      EEq a b        -> go a <> go b
+      EIte c a b     -> go c <> go a <> go b
+      EBvUlt a b     -> go a <> go b
+      EBvUle a b     -> go a <> go b
+      EBvSlt a b     -> go a <> go b
+      EBvSle a b     -> go a <> go b
+      EIntLt a b     -> go a <> go b
+      EIntLe a b     -> go a <> go b
+      EBV{}          -> mempty
+      EBvAdd a b     -> go a <> go b
+      EBvSub a b     -> go a <> go b
+      EBvMul a b     -> go a <> go b
+      EBvUdiv a b    -> go a <> go b
+      EBvUrem a b    -> go a <> go b
+      EBvSdiv a b    -> go a <> go b
+      EBvSrem a b    -> go a <> go b
+      EBvNeg a       -> go a
+      EBvNot a       -> go a
+      EBvAnd a b     -> go a <> go b
+      EBvOr a b      -> go a <> go b
+      EBvXor a b     -> go a <> go b
+      EBvShl a b     -> go a <> go b
+      EBvLShr a b    -> go a <> go b
+      EBvAShr a b    -> go a <> go b
+      EConcat a b    -> go a <> go b
+      EExtract _ _ a -> go a
+      EZext _ a      -> go a
+      ESext _ a      -> go a
+      EFromBool a    -> go a
+      EInt{}         -> mempty
+      EIntAdd a b    -> go a <> go b
+      EIntSub a b    -> go a <> go b
+      EIntMul a b    -> go a <> go b
+      EToInt a       -> go a
+      ESelect arr ix -> go arr <> go ix
+      EStore arr ix v -> go arr <> go ix <> go v
+      EConstArray _ v -> go v
+      EVar{}         -> mempty
+
+-- | The free variables of a term.
+freeVars :: Term k -> Set VarId
+freeVars = foldTerm $ \case
+  EVar _ v -> Set.singleton v
+  _        -> Set.empty
+
+-- | The set of node categories occurring anywhere in a term — used by the
+-- Model's @theory@ fold. @'IntK' \`Set.member\`@ holds iff the term contains an
+-- integer node (literal, integer arithmetic\/comparison, or a 'toInt'
+-- coercion), which is precisely the unsound case @Backend.theoryOf@ missed.
+kindsIn :: Term k -> Set SortK
+kindsIn = foldTerm (Set.singleton . kindOf . sortOf)
 
 --------------------------------------------------------------------------------
 -- Construction errors
