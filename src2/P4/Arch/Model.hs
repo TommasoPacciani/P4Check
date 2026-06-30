@@ -25,6 +25,7 @@ module Arch.Model
   , seedDeparseBuffer, getEmitted
   , bvOfWidth
   , seedMetaFields, computeDerived
+  , ask, assume, require, Absent(..)
   , staticallyDead
   , preservedFieldPaths, snapshotByIndex, snapshotPreserved, restorePreserved
   ) where
@@ -40,13 +41,14 @@ import Runtime.Env (EvalI, EvalCStep, interpError, scCallables, scTypes, updateV
 import Runtime.Context (currentStaticEnv)
 import Runtime.Fresh (evalConstExprSimple, freshDefinedValueFromType)
 import Runtime.Cast (castValue)
+import Runtime.Value.Conversion (vBitsToSymInteger)
 import Runtime.Target (MetaField(..), FieldFill(..), DerivedQuantity(..), ConstFill(..))
 import Runtime.ArchState (PreservedMeta(..), PreservedPath, emptyPreservedMeta)
 import Runtime.Cell (valueToCell)
 import Runtime.Ops (mkConWordN, mkSymWordN, toIdent)
-import Runtime.Monad (mrgModify', get, EvalMode, askEvalContext)
+import Runtime.Monad (mrgModify', get, EvalMode, askEvalContext, throwRealError)
 import Runtime.Value (OutCopy, Value(..), Header(..), EmittedPacket(..), Packet(..), PacketTail(..), Bound(..), Handle(..))
-import Foundation.Type (VType(..), ExprTy(..), ValType, parserErrorMember, BType(..))
+import Foundation.Type (VType(..), ExprTy(..), ValType, parserErrorMember, BType(..), Error, InterpError(..))
 import Data.Functor.Identity (Identity(..))
 import Grisette (con, mrgReturn, mrgSingle, toCon, toSym, WordN, SymWordN, SomeBV(..), divOrZero, freshString)
 import qualified Grisette as G
@@ -238,33 +240,91 @@ bvOfWidth wdt n = U.withMode @mode (mkConWordN wdt n) (mkSymWordN wdt n)
 -- lookup-or-policy / derive / fresh / init-const boilerplate. Fresh seeds are
 -- namespaced by the ambient 'ecSymbolNamespace', so distinct pipeline slots get
 -- independent values.
+-- | The "absent" rule for an 'ask': what to supply for an input field when the
+-- harness provided no value.
+data Absent mode
+  = Require String        -- ^ an intrinsic input that MUST be supplied: loud if absent
+  | Nondet                -- ^ always nondeterministic (@'C@ ⇒ the type's zero, @'S@ ⇒ fresh)
+  | Optional              -- ^ governed by the per-run 'MissingInputPolicy'
+  | Default (Value mode)  -- ^ a concrete default in @'C@; fresh in @'S@
+
+-- | Introduce an architecture input — the single nondeterminism primitive behind
+-- every input fill. A harness override (when present) wins in BOTH modes;
+-- otherwise the 'Absent' rule decides. @'C@ fresh values are the type's zero, @'S@
+-- fresh values are free variables.
+ask :: forall mode. EvalCStep mode
+    => String -> ValType -> Maybe (Value mode) -> Absent mode -> EvalI mode (Value mode)
+ask name ty provided absent = case provided of
+  Just v  -> castValue v ty
+  Nothing -> case absent of
+    Require msg -> interpError msg
+    Nondet      -> freshValue
+    Optional    -> do
+      pol <- rcMissingPolicy . ecRunConfig <$> askEvalContext @mode
+      case pol of
+        Permissive -> freshValue
+        Strict     -> mrgReturn (VMissingInput ty name)
+    Default d   -> U.withMode @mode (mrgReturn d) freshValue
+  where freshValue = freshDefinedValueFromType @mode (\nm -> toIdent <$> freshString nm) name ty
+
+-- | Assume an input invariant: @'S@ prunes the path; @'C@ must hold by
+-- construction (a false condition is an 'AssumptionViolated' termination, never
+-- reached on a well-defaulted input).
+assume :: forall mode. EvalCStep mode => U.GetBool mode -> EvalI mode ()
+assume c = U.mrgIf @mode c (mrgReturn ()) (throwRealError (Right AssumptionViolated))
+
+-- | Validate a harness-supplied input against an invariant: a false condition is
+-- a 'BadInput' fault (the provided value is inconsistent), distinct from a pruned
+-- path. @'S@ also assumes it (a provided symbolic input is thereby constrained).
+require :: forall mode. EvalCStep mode => U.GetBool mode -> String -> EvalI mode ()
+require c msg = U.mrgIf @mode c (mrgReturn ()) (throwRealError (Right (BadInput msg)))
+
+-- | Seed a subset of an intrinsic-metadata bus by interpreting each field's
+-- 'FieldFill'. The arch driver chooses WHICH fields at WHICH pipeline boundary
+-- (by handing this kernel the relevant subset); it never decides timing. Each
+-- input field is an 'ask' (override-first, then its 'Absent' rule); the clock
+-- fields are derived from 'ecTime' (the egress instant structurally at/after the
+-- arrival instant). Fresh seeds are namespaced by the ambient 'ecSymbolNamespace',
+-- so distinct pipeline slots get independent values.
 seedMetaFields :: forall mode. EvalCStep mode => P4.Name -> [MetaField] -> EvalI mode ()
 seedMetaFields bus = mapM_ seed1
   where
     qname fn = bus ++ "." ++ fn
-    seedFresh ty fn =
-      freshDefinedValueFromType @mode (\nm -> toIdent <$> freshString nm) (qname fn) ty
-        >>= setBusField bus fn
+    set fn v = setBusField bus fn v
+    clockSet fn ty t = castValue (VInteger (toSym True) t) ty >>= set fn
     seed1 (MetaField fn ty fill _unit) = case fill of
       LeaveUndefined -> mrgReturn ()
-      FreshSymbolic  -> seedFresh ty fn
-      Derived q      -> computeDerived q >>= \v -> castValue v ty >>= setBusField bus fn
-      InitConst c    -> either interpError (setBusField bus fn) (constFillValue ty c)
+      InitConst c    -> either interpError (set fn) (constFillValue ty c)
+      Derived q      -> computeDerived q >>= \v -> castValue v ty >>= set fn
       FromPort       -> do
         ctx <- askEvalContext @mode
-        maybe (interpError ("seedMetaFields: " ++ qname fn ++ ": ingress port not supplied by harness"))
-              (\p -> castValue (VBits (toSym True) p) ty >>= setBusField bus fn)
-              (ecInputPort ctx)
+        set fn =<< ask (qname fn) ty (VBits (toSym True) <$> ecInputPort ctx)
+                        (Require ("seedMetaFields: " ++ qname fn ++ ": ingress port not supplied by harness"))
       FromInput      -> do
         ctx <- askEvalContext @mode
-        case lookup fn (ecInputMeta ctx) of
-          Just v  -> castValue v ty >>= setBusField bus fn
-          Nothing -> case rcMissingPolicy (ecRunConfig ctx) of
-            Permissive -> seedFresh ty fn
-            Strict     -> setBusField bus fn (VMissingInput ty (qname fn))
+        set fn =<< ask (qname fn) ty (lookup fn (ecInputMeta ctx)) Optional
+      FreshSymbolic  -> set fn =<< ask (qname fn) ty Nothing Nondet
       FromClock      -> do
         ctx <- askEvalContext @mode
-        castValue (VInteger (toSym True) (ecTime ctx)) ty >>= setBusField bus fn
+        clockSet fn ty (ecTime ctx)
+      FromEgressClock -> do
+        ctx <- askEvalContext @mode
+        let arrival = ecTime ctx
+        case lookup fn (ecInputMeta ctx) of
+          Just v  -> do
+            e <- vBitsToSymInteger @mode v
+            require (e U..>= arrival) (qname fn ++ ": egress timestamp before the arrival instant")
+            clockSet fn ty e
+          Nothing -> case rcMissingPolicy (ecRunConfig ctx) of
+            Strict     -> set fn (VMissingInput ty (qname fn))
+            Permissive -> do
+              egress <- U.withMode @mode
+                (mrgReturn arrival)
+                (do dv <- freshDefinedValueFromType @mode (\nm -> toIdent <$> freshString nm) (qname fn ++ ".delay") ty
+                    d  <- vBitsToSymInteger @mode dv
+                    assume (d U..>= 0)
+                    mrgReturn (arrival + d))
+              clockSet fn ty egress
 
 -- | A field derived from the packet/state (the 'Derived' fill). @packet_length@
 -- is the input packet's wire length; in 'C it is the concrete count, in 'S the

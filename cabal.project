@@ -71,6 +71,6 @@ jobs: 3
 -- Enable GHC's job semaphore to cleanly share cores between modules
 semaphore: True
 
--- Automatically pass the parallel flag to GHC for internal modules
+-- Cap GHC's parallel module compilation to 3 cores (bare -j uses ALL cores).
 program-options
-  ghc-options: -j
+  ghc-options: -j3

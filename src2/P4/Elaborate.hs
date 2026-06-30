@@ -1283,6 +1283,18 @@ method loc recv m tys rawArgs = do
     (Just _, _)     -> throwError (StatementLevelMethod "read")     -- read(dest,idx) is a statement
     (Nothing, _)    -> archMethod                              -- not a register; maybe an arch object method
   "execute_meter" -> throwError (StatementLevelMethod "execute_meter")
+  -- PSA/PNA value-returning meter mark: indexed Meter.execute(index) /
+  -- execute(index, pre-colour). The result is the meter's colour type, resolved
+  -- from the extern signature. (Direct meters are table-owned; deferred.)
+  "execute"   -> flatArgs >>= \args -> stateRecv $ \sid kind _ -> requireKind StatefulMeter kind $ do
+    rty <- meterColourTy
+    case args of
+      [idx]      -> do idx' <- synth idx
+                       pure (mk loc rty (C.EState (St.SMeterExecute sid (Just idx') Nothing)))
+      [idx, col] -> do idx' <- synth idx
+                       col' <- synth col
+                       pure (mk loc rty (C.EState (St.SMeterExecute sid (Just idx') (Just col'))))
+      _          -> throwError (ArityError m loc)
   _ -> archMethod
   where
     arg1 args k  = case args of [a] -> k a; _ -> throwError (ArityError m loc)
@@ -1298,6 +1310,20 @@ method loc recv m tys rawArgs = do
       case path recv >>= resolveStateful ctx of
         Just (sref, kind, mElem) -> k sref kind mElem
         Nothing                  -> archMethod
+    -- The meter colour result type of @execute@, resolved from the receiver's
+    -- extern signature (all @execute@ overloads return the same colour type).
+    meterColourTy = do
+      ctx' <- ask
+      let ge' = ctxEnv ctx'
+      case P4.locVal recv of
+        P4.NameUsage (P4.NameRef False obj)
+          | Just (_, oi) <- resolveObject ctx' obj
+          , Just et <- Map.lookup (odHead oi) (geExternTypes ge') ->
+              case [ emReturn em | em <- etMethods et, emName em == "execute" ] of
+                (rt : _) -> groundExprTy loc
+                              (substVar (Map.fromList (zip (map TyVar (etTypeParams et)) (odTypeArgs oi))) rt)
+                []       -> throwError (UnknownExtern "execute")
+        _ -> throwError (BadMember (P4.locVal recv))
     -- A packet method requires a receiver of the matching packet role; a
     -- wrong-role packet (extract on packet_out / emit on packet_in) or a
     -- non-packet receiver is a loud type error. The Core node stays operand-less

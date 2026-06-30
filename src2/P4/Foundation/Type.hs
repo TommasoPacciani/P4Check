@@ -379,6 +379,7 @@ data InterpError
   | ErrorContext String InterpError   -- ^ Error with context annotation
   | UndefinedBehavior String          -- ^ P4 undefined behavior detected
   | AssumptionViolated                -- ^ A 'symAssume' precondition failed (path pruned, not a bug)
+  | BadInput String                   -- ^ A harness-supplied input is inconsistent with an input invariant (e.g. an egress timestamp before the arrival instant). A genuine fault, distinct from 'AssumptionViolated' — it is the inputs that are ill-formed, not a pruned path.
   deriving (Show, Generic)
   deriving Mergeable via (Default InterpError)
 

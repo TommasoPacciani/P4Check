@@ -28,6 +28,7 @@ module Runtime.Extern
   , applyCounterBasis
     -- * Meter Operations
   , meterExecuteById
+  , meterExecuteAwareById
   , directMeterRead
     -- * Register Operations
   , registerReadById
@@ -182,14 +183,21 @@ incrementValueConcrete packetBytes = \case
 -- resolved from the ordinal at the call site, which holds the result type.
 meterExecuteById :: forall mode. EvalConfig mode
                  => StatefulSchemaId -> Value mode -> EvalI mode (GetInteger mode)
-meterExecuteById sid idxVal = meterIndexed @mode sid idxVal Green
+meterExecuteById sid idxVal = meterIndexed @mode sid idxVal (toSym (toInteger (fromEnum Green)))
+
+-- | Colour-aware indexed @meter.execute(index, pre-colour)@: as 'meterExecuteById'
+-- but the incoming colour ordinal clamps the result downward (a packet entering
+-- Yellow can never leave Green; entering Red stays Red).
+meterExecuteAwareById :: forall mode. EvalConfig mode
+                      => StatefulSchemaId -> Value mode -> GetInteger mode -> EvalI mode (GetInteger mode)
+meterExecuteAwareById sid idxVal preColor = meterIndexed @mode sid idxVal preColor
 
 -- | The shared indexed-meter step. An unconfigured meter returns Green and
 -- leaves the cell untouched (the controller has installed no rates); a
 -- configured meter reads its bucket cell, refills against elapsed time, marks
 -- the packet, and writes the updated buckets and colour back.
 meterIndexed :: forall mode. EvalConfig mode
-             => StatefulSchemaId -> Value mode -> MeterColor -> EvalI mode (GetInteger mode)
+             => StatefulSchemaId -> Value mode -> GetInteger mode -> EvalI mode (GetInteger mode)
 meterIndexed sid idxVal preColor = do
   ei    <- lookupStatefulSchema @mode sid
   mmode <- case eiShape ei of
@@ -238,7 +246,7 @@ meterCellFields = \case
 -- algorithm. @last = 0@ is the never-refilled sentinel: the first configured
 -- execute sees full buckets. Returns @(colour ordinal, tc', second', now)@.
 meterStepCell :: forall mode. EvalConfig mode
-              => MeterParams mode -> MeterColor -> GetInteger mode -> GetInteger mode
+              => MeterParams mode -> GetInteger mode -> GetInteger mode -> GetInteger mode
               -> (GetInteger mode, GetInteger mode, GetInteger mode)
               -> (GetInteger mode, GetInteger mode, GetInteger mode, GetInteger mode)
 meterStepCell params preColor now demand (tc, tx, lastT) =
@@ -269,12 +277,12 @@ meterStepCell params preColor now demand (tc, tx, lastT) =
 -- gates Green; a packet that already entered as Yellow cannot become Green, and
 -- one that entered Red stays Red. Returns @(ordinal, tc'', tp'')@.
 classifyTrTCM :: forall mode. EvalConfig mode
-              => MeterColor -> GetInteger mode -> (GetInteger mode, GetInteger mode)
+              => GetInteger mode -> GetInteger mode -> (GetInteger mode, GetInteger mode)
               -> (GetInteger mode, GetInteger mode, GetInteger mode)
 classifyTrTCM preColor b (tc, tp) =
   let i n      = toSym (n :: Integer) :: GetInteger mode
-      isRed    = (if preColor == Red    then toSym True else toSym False) .|| (tp U..< b)
-      isYellow = symNot isRed .&& ((if preColor >= Yellow then toSym True else toSym False) .|| (tc U..< b))
+      isRed    = (preColor U..== i 2) .|| (tp U..< b)
+      isYellow = symNot isRed .&& ((preColor U..>= i 1) .|| (tc U..< b))
       tpF      = U.symIte @mode isRed tp (tp - b)
       tcF      = U.symIte @mode (isRed .|| isYellow) tc (tc - b)
       ord      = U.symIte @mode isRed (i 2) (U.symIte @mode isYellow (i 1) (i 0))
@@ -284,12 +292,12 @@ classifyTrTCM preColor b (tc, tp) =
 -- the excess bucket; colour-aware downgrades only (a Red-marked packet cannot
 -- regain colour). Returns @(ordinal, tc'', te'')@.
 classifySrTCM :: forall mode. EvalConfig mode
-              => MeterColor -> GetInteger mode -> (GetInteger mode, GetInteger mode)
+              => GetInteger mode -> GetInteger mode -> (GetInteger mode, GetInteger mode)
               -> (GetInteger mode, GetInteger mode, GetInteger mode)
 classifySrTCM preColor b (tc, te) =
   let i n       = toSym (n :: Integer) :: GetInteger mode
-      canGreen  = (if preColor == Green  then toSym True else toSym False) .&& (tc U..>= b)
-      canYellow = symNot canGreen .&& (if preColor <= Yellow then toSym True else toSym False) .&& (te U..>= b)
+      canGreen  = (preColor U..== i 0) .&& (tc U..>= b)
+      canYellow = symNot canGreen .&& (preColor U..<= i 1) .&& (te U..>= b)
       tcF       = U.symIte @mode canGreen  (tc - b) tc
       teF       = U.symIte @mode canYellow (te - b) te
       ord       = U.symIte @mode canGreen (i 0) (U.symIte @mode canYellow (i 1) (i 2))

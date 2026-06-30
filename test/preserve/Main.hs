@@ -16,10 +16,23 @@ import Test.Tasty.HUnit
 
 import qualified Surface.Parser as Parser
 import STF.Parser (parseSTF)
-import STF.Run (runStf, stfReplayRung, checkStf, stfUnsupported, StfVerdict(..), StfRun(..), stfRunInput, stfPacketInputs, tableSchemas)
-import Driver (stepP4Traced, prepareP4)
-import Runtime.Monad (Step(..), StepLabel(..))
+import STF.Run (runStf, stfReplayRung, checkStf, stfUnsupported, StfVerdict(..), StfRun(..), stfRunInput, stfPacketInputs, tableSchemas, cpStmt, litExpr)
+import Driver (stepP4Traced, prepareP4, prepareP4At, PreparedP4(..))
+import Runtime.Monad (Step(..), StepLabel(..), runIWithContext)
 import Data.Functor.Identity (runIdentity)
+
+import ControlPlane (CPExt(..), CPProgram)
+import Eval.Input (PacketInput(..), RunInput(..), SeedMode(..), seedPersistentState)
+import Runtime.Env
+  ( emptyConfig, rtPersistentState, RunConfig(..), MissingInputPolicy(..)
+  , emptyControlPlaneInput, EvalContext(..), StaticContext, resolveStatefulSchemaId )
+import Runtime.Value (OutCopy(..), packetCursorFromBytes)
+import Runtime.Ops (toIdent, mkConWordN)
+import Foundation.Stateful (StatefulKind(..), unStatefulSchemaId)
+import Foundation.Type (VType(..))
+import Grisette.Unified (EvalModeTag(..))
+import Grisette (toSym)
+import Data.Word (Word8)
 
 import Runtime.Target
   ( targetFor, tmImpl, idUndefined, idRegisterInit
@@ -74,7 +87,18 @@ main = defaultMain $ testGroup "preserve"
   , testGroup "tna"
     [ testCase "unicast-forward-and-drop" tTnaForward
     , testCase "port-metadata-unpack"     tTnaPortMetaUnpack
-    , testCase "register-action-rmw"      tTnaRegExec ]
+    , testCase "register-action-rmw"      tTnaRegExec
+    , testCase "checksum-incremental"     tTnaChecksum
+    , testCase "checksum-residual"        tTnaChecksumResidual ]
+  , testGroup "clock (slice 1)"
+    [ testCase "explicit-piTime-projects-to-timestamp" tClockExplicit
+    , testCase "step-index-default-clock"              tClockStepDefault
+    ]
+  , testGroup "meter (slice 2)"
+    [ testCase "unconfigured-is-green"        tMeterUnconfigured
+    , testCase "configured-green-yellow-red-refill" tMeterConfigured
+    , testCase "colour-aware-downgrades"      tMeterColourAware
+    ]
   , testGroup "target-model (A1b)"
     -- the abstract/concrete ImplDefined lattice: a concrete device pins its
     -- realized choices; the abstract specA keeps the over-approximation.
@@ -1003,3 +1027,300 @@ tTnaRegExec = runCase
      , "expect 1 0506"
      , "register_read reg 0"
      , "# expect 7" ])
+
+-- | As 'tna' but with a control-local @Checksum()@ and a 3-field header
+-- (@a@/@b@/@csum@). The apply folds @{a, b}@ into the accumulator, subtracts
+-- @{b}@ back out, and writes the complemented running sum into @csum@ — the
+-- incremental RFC-1624 path (add → subtract → get).
+tnaChecksum :: String -> String
+tnaChecksum igBody = unlines
+  [ "#include <core.p4>"
+  , "#include <tna.p4>"
+  , "header data_t { bit<16> a; bit<16> b; bit<16> csum; }"
+  , "struct header_t { data_t data; }"
+  , "struct metadata_t { bit<8> unused; }"
+  , "parser IgParser(packet_in pkt, out header_t hdr, out metadata_t ig_md,"
+  , "                out ingress_intrinsic_metadata_t ig_intr_md) {"
+  , "  state start {"
+  , "    pkt.extract(ig_intr_md);"
+  , "    pkt.advance(PORT_METADATA_SIZE);"
+  , "    pkt.extract(hdr.data);"
+  , "    transition accept; } }"
+  , "control Ig(inout header_t hdr, inout metadata_t ig_md,"
+  , "           in ingress_intrinsic_metadata_t ig_intr_md,"
+  , "           in ingress_intrinsic_metadata_from_parser_t ig_prsr_md,"
+  , "           inout ingress_intrinsic_metadata_for_deparser_t ig_dprsr_md,"
+  , "           inout ingress_intrinsic_metadata_for_tm_t ig_tm_md) {"
+  , "  Checksum() csum;"
+  , "  apply {" ++ igBody ++ "} }"
+  , "control IgDeparser(packet_out pkt, inout header_t hdr, in metadata_t ig_md,"
+  , "                   in ingress_intrinsic_metadata_for_deparser_t ig_dprsr_md) {"
+  , "  apply { pkt.emit(hdr); } }"
+  , "parser EgParser(packet_in pkt, out header_t hdr, out metadata_t eg_md,"
+  , "                out egress_intrinsic_metadata_t eg_intr_md) {"
+  , "  state start {"
+  , "    pkt.extract(eg_intr_md);"
+  , "    pkt.extract(hdr.data);"
+  , "    transition accept; } }"
+  , "control Eg(inout header_t hdr, inout metadata_t eg_md,"
+  , "           in egress_intrinsic_metadata_t eg_intr_md,"
+  , "           in egress_intrinsic_metadata_from_parser_t eg_prsr_md,"
+  , "           inout egress_intrinsic_metadata_for_deparser_t eg_dprsr_md,"
+  , "           inout egress_intrinsic_metadata_for_output_port_t eg_oport_md) {"
+  , "  apply { } }"
+  , "control EgDeparser(packet_out pkt, inout header_t hdr, in metadata_t eg_md,"
+  , "                   in egress_intrinsic_metadata_for_deparser_t eg_dprsr_md) {"
+  , "  apply { pkt.emit(hdr); } }"
+  , "Pipeline(IgParser(), Ig(), IgDeparser(), EgParser(), Eg(), EgDeparser()) pipe;"
+  , "Switch(pipe) main;"
+  ]
+
+-- T4-A/B: add {a,b} then subtract {b} leaves the one's-complement sum of {a}
+-- in the accumulator, so get() = ~a. For a=0x1234, b=0x5678: the end-around-carry
+-- fold of (a+b) minus b folds back to a, complemented to 0xEDCB. The emitted csum
+-- field is the oracle for add + subtract + get over the shared csum16 kernel.
+tTnaChecksum :: Assertion
+tTnaChecksum = runCase
+  (tnaChecksum (unlines
+     [ "ig_tm_md.ucast_egress_port = ig_intr_md.ingress_port;"
+     , "csum.add({hdr.data.a, hdr.data.b});"
+     , "csum.subtract({hdr.data.b});"
+     , "hdr.data.csum = csum.get();" ]))
+  (unlines [ "packet 1 123456780000", "expect 1 12345678edcb" ])
+
+-- T4-C: @subtract_all_and_deposit@ in the parser. The parser adds @fa@, deposits
+-- the running checksum into @ig_md.resid@ and marks the instance an auto-subtract
+-- sink; the subsequent @pkt.extract(hdr.fb)@ is auto-subtracted from the running
+-- sum, refreshing the deposited residual. For fa=0x1234, fb=0x0011 the residual is
+-- ~(0x1234 - 0x0011) = ~0x1223 = 0xEDDC (one's-complement: end-around-carry fold of
+-- 0x1234 + ~0x0011). The control copies @resid@ into the emitted @fr@ header, which
+-- is the oracle for deposit + the post-extract auto-subtract coupling.
+tnaChecksumResidual :: String
+tnaChecksumResidual = unlines
+  [ "#include <core.p4>"
+  , "#include <tna.p4>"
+  , "header w_t { bit<16> v; }"
+  , "struct header_t { w_t fa; w_t fb; w_t fr; }"
+  , "struct metadata_t { bit<16> resid; }"
+  , "parser IgParser(packet_in pkt, out header_t hdr, out metadata_t ig_md,"
+  , "                out ingress_intrinsic_metadata_t ig_intr_md) {"
+  , "  Checksum() csum;"
+  , "  state start {"
+  , "    pkt.extract(ig_intr_md);"
+  , "    pkt.advance(PORT_METADATA_SIZE);"
+  , "    pkt.extract(hdr.fa);"
+  , "    csum.add({hdr.fa.v});"
+  , "    csum.subtract_all_and_deposit(ig_md.resid);"
+  , "    pkt.extract(hdr.fb);"
+  , "    transition accept; } }"
+  , "control Ig(inout header_t hdr, inout metadata_t ig_md,"
+  , "           in ingress_intrinsic_metadata_t ig_intr_md,"
+  , "           in ingress_intrinsic_metadata_from_parser_t ig_prsr_md,"
+  , "           inout ingress_intrinsic_metadata_for_deparser_t ig_dprsr_md,"
+  , "           inout ingress_intrinsic_metadata_for_tm_t ig_tm_md) {"
+  , "  apply {"
+  , "    ig_tm_md.ucast_egress_port = ig_intr_md.ingress_port;"
+  , "    hdr.fr.setValid();"
+  , "    hdr.fr.v = ig_md.resid; } }"
+  , "control IgDeparser(packet_out pkt, inout header_t hdr, in metadata_t ig_md,"
+  , "                   in ingress_intrinsic_metadata_for_deparser_t ig_dprsr_md) {"
+  , "  apply { pkt.emit(hdr); } }"
+  , "parser EgParser(packet_in pkt, out header_t hdr, out metadata_t eg_md,"
+  , "                out egress_intrinsic_metadata_t eg_intr_md) {"
+  , "  state start {"
+  , "    pkt.extract(eg_intr_md);"
+  , "    pkt.extract(hdr.fa);"
+  , "    pkt.extract(hdr.fb);"
+  , "    pkt.extract(hdr.fr);"
+  , "    transition accept; } }"
+  , "control Eg(inout header_t hdr, inout metadata_t eg_md,"
+  , "           in egress_intrinsic_metadata_t eg_intr_md,"
+  , "           in egress_intrinsic_metadata_from_parser_t eg_prsr_md,"
+  , "           inout egress_intrinsic_metadata_for_deparser_t eg_dprsr_md,"
+  , "           inout egress_intrinsic_metadata_for_output_port_t eg_oport_md) {"
+  , "  apply { } }"
+  , "control EgDeparser(packet_out pkt, inout header_t hdr, in metadata_t eg_md,"
+  , "                   in egress_intrinsic_metadata_for_deparser_t eg_dprsr_md) {"
+  , "  apply { pkt.emit(hdr); } }"
+  , "Pipeline(IgParser(), Ig(), IgDeparser(), EgParser(), Eg(), EgDeparser()) pipe;"
+  , "Switch(pipe) main;"
+  ]
+
+tTnaChecksumResidual :: Assertion
+tTnaChecksumResidual = runCase tnaChecksumResidual
+  (unlines [ "packet 1 12340011", "expect 1 12340011eddc" ])
+
+--------------------------------------------------------------------------------
+-- Clock + meter harness (slices 1 + 2)
+--------------------------------------------------------------------------------
+
+-- | A bare per-run environment for an inline concrete replay: empty control
+-- plane, fresh persistent state, permissive missing-input policy.
+bareRunInput :: RunInput 'C
+bareRunInput = RunInput
+  { riControl     = emptyControlPlaneInput
+  , riSeed        = SeedInitial
+  , riRunConfig   = RunConfig { rcRecircBound = 8, rcSymbolNamespace = "test", rcMissingPolicy = Permissive }
+  , riConstraints = []
+  , riBinders     = []
+  }
+
+-- | Elaborate and concretely replay an inline program over hand-built one-byte
+-- packets, each carrying an explicit clock instant (@Just t@) or the step-index
+-- default (@Nothing@), plus a step-0 control program built from the prepared
+-- static context (so a meter-config op can resolve the instance's schema name).
+-- Returns the egress port chosen per packet (@Nothing@ = no output copy). Unlike
+-- the STF 'runCase' path, this exposes 'piTime' and 'piControl' directly.
+stepPorts :: String -> (StaticContext 'C -> CPProgram) -> [(Word8, Maybe Integer)] -> IO [Maybe Integer]
+stepPorts p4src mkCp0 steps =
+  withSystemTempFile "feature.p4" $ \fp h -> do
+    hPutStr h p4src
+    hClose h
+    pr <- Parser.parseP4File [] [includeDir] fp
+    case pr of
+      Left e     -> assertFailure ("parse failed:\n" ++ e)
+      Right prog -> case stfReplayRung Nothing prog of
+        Left de  -> assertFailure ("dispatch failed: " ++ show de)
+        Right rc -> case prepareP4At rc prog bareRunInput of
+          Left de -> assertFailure ("prepare failed: " ++ show de)
+          Right p ->
+            let cp0  = mkCp0 (ecStatic (p4Context p))
+                pins = [ PacketInput
+                           { piPacket   = packetCursorFromBytes [b]
+                           , piPort     = mkConWordN 16 0
+                           , piMetadata = []
+                           , piControl  = if i == (0 :: Int) then cp0 else []
+                           , piTime     = fmap toSym mt }
+                       | (i, (b, mt)) <- zip [0 ..] steps ]
+                res = fmap (\((r, _st), _w, _l) -> r)
+                        $ runIdentity
+                        $ runIWithContext @'C
+                            (do p4Instantiate p; mapM (p4Step p) pins)
+                            (p4Context p)
+                            ((emptyConfig @'C) { rtPersistentState = seedPersistentState (riSeed bareRunInput) })
+                            (toIdent (rcSymbolNamespace (riRunConfig bareRunInput)))
+            in case res of
+                 Left ee    -> assertFailure ("run eval error: " ++ show ee)
+                 Right outs -> pure (map firstPort outs)
+  where
+    firstPort ocs = listToMaybe [ toInteger pt | oc <- ocs, ocPresent oc, Just pt <- [ocPort oc] ]
+
+-- | A step-0 control program that installs a trTCM meter config @[cir,cbs,pir,pbs]@
+-- on the instance named @m@, resolving its schema id (the FQN the control plane
+-- addresses) from the prepared static context.
+installMeter :: [Integer] -> StaticContext 'C -> CPProgram
+installMeter cfg sc = case resolveStatefulSchemaId StatefulMeter "m" sc of
+  Left err  -> error ("test: could not resolve meter 'm': " ++ err)
+  Right sid -> [ cpStmt (CPSetMeter (drop (length "meter:") (unStatefulSchemaId sid))
+                                    (map (litExpr TInteger) cfg)) ]
+
+-- | A v1model program that forwards each packet to @ingress_global_timestamp + 1@
+-- (the @+1@ keeps a t=0 packet off the drop-prone port 0): the egress port is a
+-- direct readout of this packet's clock instant.
+clockProg :: String
+clockProg = v1 " bit<8> x; " ""
+  " std.egress_spec = ((bit<9>)(std.ingress_global_timestamp[7:0])) + 9w1; " ""
+
+-- | The PSA meter skeleton (mirrors 'psa') with a control-local indexed
+-- @Meter@ in PACKETS mode (demand = 1/packet, basis-independent); the @igInner@
+-- hook is the ingress @apply@ body.
+psaMeterWith :: String -> String
+psaMeterWith igInner = unlines
+  [ "#include <core.p4>"
+  , "#include <bmv2/psa.p4>"
+  , "header data_t { bit<8> a; }"
+  , "struct headers { data_t data; }"
+  , "struct metadata { bit<8> kept; }"
+  , "struct nm_t { bit<8> b; }"
+  , "struct ci2e_t { bit<8> b; }"
+  , "struct ce2e_t { bit<8> b; }"
+  , "struct rsb_t { bit<8> b; }"
+  , "struct rcl_t { bit<8> b; }"
+  , "parser IP(packet_in buffer, out headers hdr, inout metadata meta,"
+  , "          in psa_ingress_parser_input_metadata_t istd,"
+  , "          in rsb_t resubmit_meta, in rcl_t recirculate_meta) {"
+  , "  state start { buffer.extract(hdr.data); transition accept; } }"
+  , "control IG(inout headers hdr, inout metadata meta,"
+  , "           in psa_ingress_input_metadata_t istd,"
+  , "           inout psa_ingress_output_metadata_t ostd) {"
+  , "  Meter<bit<8>>(32w4, PSA_MeterType_t.PACKETS) m;"
+  , "  apply {" ++ igInner ++ "} }"
+  , "control ID(packet_out buffer, out ci2e_t clone_i2e_meta, out rsb_t resubmit_meta,"
+  , "           out nm_t normal_meta, inout headers hdr, in metadata meta,"
+  , "           in psa_ingress_output_metadata_t istd) {"
+  , "  apply { buffer.emit(hdr.data); } }"
+  , "parser EP(packet_in buffer, out headers hdr, inout metadata meta,"
+  , "          in psa_egress_parser_input_metadata_t istd,"
+  , "          in nm_t normal_meta, in ci2e_t clone_i2e_meta, in ce2e_t clone_e2e_meta) {"
+  , "  state start { buffer.extract(hdr.data); transition accept; } }"
+  , "control EG(inout headers hdr, inout metadata meta,"
+  , "           in psa_egress_input_metadata_t istd,"
+  , "           inout psa_egress_output_metadata_t ostd) { apply { } }"
+  , "control ED(packet_out buffer, out ce2e_t clone_e2e_meta, out rcl_t recirculate_meta,"
+  , "           inout headers hdr, in metadata meta,"
+  , "           in psa_egress_output_metadata_t istd,"
+  , "           in psa_egress_deparser_input_metadata_t edstd) {"
+  , "  apply { buffer.emit(hdr.data); } }"
+  , "PSA_Switch(IngressPipeline(IP(), IG(), ID()), PacketReplicationEngine(),"
+  , "           EgressPipeline(EP(), EG(), ED()), BufferingQueueingEngine()) main;"
+  ]
+
+-- | Forward by the resolved meter colour: GREEN ⇒ port 1, YELLOW ⇒ 2, RED ⇒ 3.
+forwardByColour :: String
+forwardByColour = unlines
+  [ "if (c == PSA_MeterColor_t.GREEN) { send_to_port(ostd, (PortId_t)1); }"
+  , "else if (c == PSA_MeterColor_t.YELLOW) { send_to_port(ostd, (PortId_t)2); }"
+  , "else { send_to_port(ostd, (PortId_t)3); }" ]
+
+-- | Colour-blind execute(index): the result colour steers the port.
+colourBlindIg :: String
+colourBlindIg = "PSA_MeterColor_t c = m.execute(8w0);\n" ++ forwardByColour
+
+-- | Colour-aware execute(index, pre-colour): the pre-colour is chosen by the
+-- packet's first byte (0 ⇒ GREEN, 1 ⇒ YELLOW, else RED).
+colourAwareIg :: String
+colourAwareIg = unlines
+  [ "PSA_MeterColor_t pre;"
+  , "if (hdr.data.a == 0) { pre = PSA_MeterColor_t.GREEN; }"
+  , "else if (hdr.data.a == 1) { pre = PSA_MeterColor_t.YELLOW; }"
+  , "else { pre = PSA_MeterColor_t.RED; }"
+  , "PSA_MeterColor_t c = m.execute(8w0, pre);" ] ++ forwardByColour
+
+-- Clock (slice 1): an explicit per-packet 'piTime' projects into the v1model
+-- ingress_global_timestamp (FromClock); t=5 and t=9 forward to ports 6 and 10.
+tClockExplicit :: Assertion
+tClockExplicit = do
+  ports <- stepPorts clockProg (const []) [(0xff, Just 5), (0xff, Just 9)]
+  ports @?= [Just 6, Just 10]
+
+-- Clock (slice 1): with no explicit instant, the clock defaults to the step
+-- index (0 then 1), so the two packets forward to ports 1 and 2.
+tClockStepDefault :: Assertion
+tClockStepDefault = do
+  ports <- stepPorts clockProg (const []) [(0xff, Nothing), (0xff, Nothing)]
+  ports @?= [Just 1, Just 2]
+
+-- Meter (slice 2): an unconfigured meter returns GREEN regardless (the
+-- controller installed no rates), so every packet forwards to port 1.
+tMeterUnconfigured :: Assertion
+tMeterUnconfigured = do
+  ports <- stepPorts (psaMeterWith colourBlindIg) (const []) [(0xaa, Just 1), (0xaa, Just 2)]
+  ports @?= [Just 1, Just 1]
+
+-- Meter (slice 2): a configured trTCM meter (cir=1,cbs=2,pir=1,pbs=3; demand
+-- 1/packet) drains over a same-instant burst — GREEN, GREEN, YELLOW, RED — and
+-- once the clock advances far enough (t=11) the buckets refill back to GREEN.
+tMeterConfigured :: Assertion
+tMeterConfigured = do
+  ports <- stepPorts (psaMeterWith colourBlindIg) (installMeter [1, 2, 1, 3])
+             [ (0xaa, Just 1), (0xaa, Just 1), (0xaa, Just 1), (0xaa, Just 1), (0xaa, Just 11) ]
+  ports @?= [Just 1, Just 1, Just 2, Just 3, Just 1]
+
+-- Meter (slice 2): colour-aware execute downgrades only. With buckets that never
+-- limit (cbs=pbs=255), the pre-colour passed in is the result: GREEN stays
+-- GREEN, YELLOW stays YELLOW, RED stays RED ⇒ ports 1, 2, 3.
+tMeterColourAware :: Assertion
+tMeterColourAware = do
+  ports <- stepPorts (psaMeterWith colourAwareIg) (installMeter [0, 255, 0, 255])
+             [ (0x00, Just 1), (0x01, Just 2), (0x02, Just 3) ]
+  ports @?= [Just 1, Just 2, Just 3]

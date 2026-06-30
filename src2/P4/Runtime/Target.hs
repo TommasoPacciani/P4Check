@@ -268,6 +268,7 @@ data FieldFill
   = FromPort                 -- ^ the intrinsic ingress/egress port, bit-cast to width
   | FromInput                -- ^ a provided environmental input, else the missing-input policy
   | FromClock                -- ^ the per-packet clock instant ('EvalContext.ecTime'), bit-cast to width
+  | FromEgressClock          -- ^ the egress instant: the arrival clock plus a non-negative residence delay (a harness-provided value is validated at/after arrival; an absent one defaults to zero delay in @'C@ and a fresh delay in @'S@), bit-cast to width
   | Derived DerivedQuantity  -- ^ computed from the packet/state
   | FreshSymbolic            -- ^ always fresh-defined-symbolic (queue/timing garbage)
   | InitConst ConstFill      -- ^ an architecture-mandated initial literal (e.g. PSA @drop // true@)
@@ -395,7 +396,7 @@ v1MetaSchema =
       , MetaField "deq_qdepth"               (TBits 19) FreshSymbolic               Nothing
       , MetaField "mcast_grp"                (TBits 16) LeaveUndefined              Nothing
       , MetaField "ingress_global_timestamp" (TBits 48) FromClock                   Nothing
-      , MetaField "egress_global_timestamp"  (TBits 48) FreshSymbolic               Nothing
+      , MetaField "egress_global_timestamp"  (TBits 48) FromEgressClock             Nothing
       , MetaField "egress_rid"               (TBits 16) LeaveUndefined              Nothing
       , MetaField "checksum_error"           (TBits 1)  LeaveUndefined              Nothing
       , MetaField "parser_error"             TError     LeaveUndefined              Nothing

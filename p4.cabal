@@ -452,6 +452,7 @@ test-suite preserve-tests
   hs-source-dirs:   test/preserve
   build-depends:    p4:p4-core
                   , p4:p4-stf
+                  , grisette >= 0.13 && <= 0.13.0.1
                   , tasty
                   , tasty-hunit
                   , temporary

@@ -61,6 +61,8 @@ module Eval
   , bindAbstractMethods
   , allocScratchCell
   , readLRef
+  , resolveLValue
+  , writeLRef
   , runParserStateMachine
   , readVarCell
   , notYetEval

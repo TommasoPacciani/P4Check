@@ -32,7 +32,7 @@ import Runtime.Env
   , EvalContext(..), TableDenotation(..) )
 import Runtime.Extern
   ( registerReadById, registerWriteById, counterCountById, directCounterCountById
-  , meterExecuteById, directMeterRead )
+  , meterExecuteById, meterExecuteAwareById, directMeterRead )
 import Runtime.FieldAccess (evalFieldAccess)
 import Runtime.Fresh (defaultValueFromType, realizeLeafRead)
 import Runtime.HeaderStack
@@ -374,7 +374,12 @@ evalExprWith ops (C.Expr ann node) = case node of
             idx <- evalExpr idxE
             ord <- meterExecuteById @mode sid idx
             meterColorValue @mode ty ord
-          Just _  -> interpError "meter execute: colour-aware execute(index, pre-colour) is wired with the value-returning meter forms in a later part"
+          Just colE -> do
+            idx  <- evalExpr idxE
+            colV <- evalExpr colE
+            pre  <- ordinalFromColorValue @mode (C.exprType colE) colV
+            ord  <- meterExecuteAwareById @mode sid idx pre
+            meterColorValue @mode ty ord
         Nothing -> interpError "meter execute: direct (table-owned) meter cells are modeled in a later slice"
     SDirectMeterRead schema -> do
       let sid = C.schemaIdOf schema
@@ -443,27 +448,61 @@ meterColorWidth = \case
   TVal (TEnum _ _ (Just (TBits w))) -> mrgReturn (fromInteger w)
   t -> interpError $ "Eval: meter color type must be bit<W> or a bit-backed enum, got: " ++ show t
 
+-- | The symbolic value of a named meter-colour enum member (e.g. @GREEN@),
+-- failing loud if the colour type's enum lacks it.
+meterEnumMember :: forall mode. EvalCStep mode
+                => [(String, Integer)] -> String -> EvalI mode (U.GetInteger mode)
+meterEnumMember members nm =
+  maybe (interpError ("Eval: meter colour enum has no '" ++ nm ++ "' member"))
+        (\v -> mrgReturn (toSym v :: U.GetInteger mode))
+        (lookup nm members)
+
 -- | Resolve a meter result's colour ordinal (0 = Green, 1 = Yellow, 2 = Red) to
--- the on-the-wire value of its result type: a serializable-enum result (PSA/PNA
--- @*_MeterColor_t@) maps each ordinal to the enum member's value by name; a bare
--- @bit<W>@ result (v1model @execute_meter@) carries the ordinal directly. The
--- code is widened to the result type's width.
+-- the on-the-wire value of its result type. A meter-colour enum (PSA/PNA plain
+-- @*_MeterColor_t@, or a Tofino serializable @MeterColor_t@) maps each ordinal to
+-- the member's value by name; the value is carried as the same runtime shape the
+-- enum literal would take ('VInteger' for a plain enum, 'VBits'/'VInt' for a
+-- serializable one). A bare @bit<W>@ result (v1model @execute_meter@) carries the
+-- ordinal directly.
 meterColorValue :: forall mode. EvalCStep mode
                 => ExprTy -> U.GetInteger mode -> EvalI mode (Value mode)
-meterColorValue ty ord = do
-  w    <- meterColorWidth ty
-  code <- case ty of
-    TVal (TEnum _ members _) ->
-      let memberCode nm = maybe (interpError ("Eval: meter result enum has no '" ++ nm ++ "' member"))
-                                (\v -> mrgReturn (toSym v :: U.GetInteger mode))
-                                (lookup nm members)
-      in do g <- memberCode "GREEN"
-            y <- memberCode "YELLOW"
-            r <- memberCode "RED"
-            mrgReturn (U.symIte @mode (ord U..== litI 0) g (U.symIte @mode (ord U..== litI 1) y r))
-    TVal (TBits _) -> mrgReturn ord
-    t              -> interpError ("Eval: meter result type must be bit<W> or a bit-backed enum, got: " ++ show t)
-  mrgReturn (VBits (toSym True) (intToSomeBV @mode (toInteger w) code))
+meterColorValue ty ord = case ty of
+  TVal (TEnum _ members munder) -> do
+    g <- meterEnumMember @mode members "GREEN"
+    y <- meterEnumMember @mode members "YELLOW"
+    r <- meterEnumMember @mode members "RED"
+    let code = U.symIte @mode (ord U..== litI 0) g (U.symIte @mode (ord U..== litI 1) y r)
+    case munder of
+      Nothing        -> mrgReturn (VInteger (toSym True) code)                              -- plain enum: ordinal value
+      Just (TBits w) -> mrgReturn (VBits (toSym True) (intToSomeBV @mode w code))
+      Just (TInt w)  -> mrgReturn (VInt (toSym True) w code)
+      Just other     -> interpError ("Eval: meter colour enum has an unsupported underlying type: " ++ show other)
+  TVal (TBits w) -> mrgReturn (VBits (toSym True) (intToSomeBV @mode w ord))                -- bare bit<W>: ordinal directly
+  t              -> interpError ("Eval: meter result type must be a colour enum or bit<W>, got: " ++ show t)
+  where litI n = toSym (n :: Integer) :: U.GetInteger mode
+
+-- | Map a meter pre-colour value (the colour-aware @execute@ argument) back to a
+-- 'MeterColor' ordinal (0 = Green, 1 = Yellow, 2 = Red): the inverse of
+-- 'meterColorValue'. A colour enum matches its member values by name (anything
+-- other than Green/Yellow is treated as Red, the catch-all); a bare @bit<W>@
+-- colour carries the ordinal directly. The incoming value is the program's own
+-- colour shape ('VInteger' for a plain enum, 'VBits'/'VInt' for a serializable
+-- one or a bare @bit<W>@).
+ordinalFromColorValue :: forall mode. EvalCStep mode
+                      => ExprTy -> Value mode -> EvalI mode (U.GetInteger mode)
+ordinalFromColorValue cty v = do
+  code <- case v of
+            VInteger _ i -> mrgReturn i
+            VInt _ _ i   -> mrgReturn i
+            VBits _ b    -> mrgReturn (someBVToInteger @mode b)
+            _            -> interpError "Eval: meter pre-colour is not a scalar colour value"
+  case cty of
+    TVal (TEnum _ members _) -> do
+      g <- meterEnumMember @mode members "GREEN"
+      y <- meterEnumMember @mode members "YELLOW"
+      mrgReturn (U.symIte @mode (code U..== g) (litI 0) (U.symIte @mode (code U..== y) (litI 1) (litI 2)))
+    TVal (TBits _) -> mrgReturn code
+    t              -> interpError ("Eval: meter pre-colour type must be a colour enum or bit<W>, got: " ++ show t)
   where litI n = toSym (n :: Integer) :: U.GetInteger mode
 
 -- | The value type carried by a node annotation. Table keys, params, and other

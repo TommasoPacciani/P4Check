@@ -581,12 +581,12 @@ instance ArchDriver V1Ext where
       seedEgressMeta :: EvalI mode ()
       seedEgressMeta = do
         fs <- stdSchema
-        seedMetaFields "standard_metadata_t" (filter ((== FreshSymbolic) . mfFill) fs)
-        -- egress_global_timestamp is at or after ingress_global_timestamp (= the
-        -- packet clock ecTime); the queueing delay between them is non-negative.
-        egTs <- someBVToInteger @mode <$> stdFieldBV "egress_global_timestamp"
-        now  <- ecTime <$> askEvalContext @mode
-        U.mrgIf @mode (egTs U..>= now) (mrgReturn ()) (throwRealError (Right AssumptionViolated))
+        -- The queue/timing fields (FreshSymbolic) plus the egress clock
+        -- (FromEgressClock): the arrival instant plus a non-negative residence
+        -- delay, so the egress timestamp is at/after the ingress instant by
+        -- construction (distinct per slot via the slot's symbol namespace).
+        seedMetaFields "standard_metadata_t"
+          (filter ((\f -> f == FreshSymbolic || f == FromEgressClock) . mfFill) fs)
 
       portSomeBV :: Integer -> U.GetSomeWordN mode
       portSomeBV p = bvOfWidth 9 p

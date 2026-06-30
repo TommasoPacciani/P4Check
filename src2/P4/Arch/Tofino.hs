@@ -31,12 +31,11 @@ module Arch.Tofino
 
 import qualified Surface.Ast as P4
 import qualified Core as C
-import Core (Expr, exprType, renderFQN, Ref)
-import Foundation.Type (VType(..), ExprTy(..), ValType, OpenVType, TArg)
+import Core (Expr, renderFQN, Ref)
+import Foundation.Type (VType(..), ExprTy(..), ValType)
 import Runtime.Object (ObjectId)
 import Foundation.Stateful (CounterRepr(..), MeterMode(..), StatefulSchemaId)
 import Elaborate (ArchElab(..), ResolvedExtern(..), TypeError(..), Elab, ObjectDescriptor(..), resolveObject)
-import qualified Data.Map.Strict as Map
 import Elaborate.Stateful
   ( elabRegisterFromArgs, elabCounterEnumStyle, elabMeterEnumStyle
   , elabDirectCounterEnumStyle, elabDirectMeterEnumStyle )
@@ -45,15 +44,17 @@ import Control.Monad.Reader (ask)
 import Data.Data (Data)
 import Data.Bits ((.&.))
 
-import Eval (EvalArchExt(..), evalExpr, assignLValue, readVarCell, invokeAbstract, allocScratchCell, readLRef)
+import Eval (EvalArchExt(..), evalExpr, assignLValue, readVarCell, invokeAbstract, allocScratchCell, readLRef, resolveLValue, writeLRef)
 import Eval.Expr (demand)
-import Eval.Types (LRef(..))
+import Eval.Types (LRef(..), LStep(..))
 import Runtime.Extern (registerReadById, registerWriteById)
 import Runtime.Stateful (lookupStatefulSchema)
 import Runtime.Stateful.Instance (eiName)
 import Runtime.Env
   ( EvalCStep, EvalI, interpError, rtArchState, rtPacket, scTarget
-  , objectIdOf, scObjectGraph, scObjectInits, odBoundRegister )
+  , objectIdOf, scObjectGraph, scObjectInits, odBoundRegister
+  , rtLocalExternState, unLocalExternState, csumDeposit, scAfterExtract, ecStatic
+  , EvalContext, LocalExternObject(..), ChecksumDepositTarget(..) )
 import Runtime.Context (currentStaticEnv)
 import Runtime.Value
   ( Value(..), OutCopy(..), PacketPath(..), Packet(..), EmittedPacket(..) )
@@ -65,14 +66,15 @@ import Runtime.Checksum
 import Runtime.Fresh (freshDefinedValueFromType, defaultValueFromType)
 import Runtime.BinOp (evalBinOp)
 import Runtime.Packet (emittedPacketCursor, canRead, readPacketValueWithVarbit_, cursorAdd)
-import Runtime.Monad (mrgModify')
+import Runtime.Monad (mrgModify', get, put, localEvalContext)
 import Runtime.Target (asMetaSchema, asPortMetadataSize, tmArch, MetaBus(..))
 import Arch.Model
   ( ArchDriver(..), StageNode(..), runStage, seedDeparseBuffer, getEmitted
-  , seedMetaFields, setBusField, busFieldBV, bvOfWidth, setBusValid )
+  , seedMetaFields, setBusField, busFieldBV, bvOfWidth, setBusValid, staticallyDead )
 import Grisette (mrgReturn, toSym, symNot, (.&&), bvSelect, bvConcat, bvZext, freshString, SymInteger, ssym, (#), type (-~>))
 import qualified Grisette.Unified as U
 import qualified Runtime.ArchState as AS
+import Text.Megaparsec.Pos (initialPos)
 
 type TnaExpr = Expr TnaExt
 
@@ -330,7 +332,19 @@ instance EvalArchExt TnaExt where
       v   <- evalExpr d
       obj <- getChecksumObject oid
       checksumUpdate v z obj
-    TnaChecksumSubtractAllAndDeposit{} -> defer "T4-C" "Checksum.subtract_all_and_deposit"
+    -- T4-C subtract_all_and_deposit(out residual): deposit the running checksum
+    -- into @residual@ and mark this instance an auto-subtract sink, so every field
+    -- extracted after the call is subtracted from the accumulator (the residual is
+    -- refreshed each time). The coupling rides the post-extract hook injected by
+    -- 'driveTna'; the parser extract path is untouched.
+    TnaChecksumSubtractAllAndDeposit ref residualE -> do
+      oid    <- oidOf ref
+      obj    <- getChecksumObject oid
+      target <- checksumDepositTarget residualE
+      let obj' = obj { csumDeposit = Just target }
+      putChecksumObject oid obj'
+      writeChecksumDeposit target (checksumResult @mode obj')
+      mrgReturn VVoid
     -- Hash<W>(algo).get(data): shared CRC/checksum kernel, fit to W (uninterpreted
     -- in symbolic mode). The shared hash kernel T2-A/T5-C member-hashing consume.
     TnaHashGet algo w dataE -> do
@@ -481,10 +495,48 @@ instance EvalArchExt TnaExt where
 -- ingress AND egress @drop_ctl@). The architecture-provided intrinsic-metadata
 -- headers are marked valid before seeding. Multicast / mirror / resubmit
 -- re-entry are later refinements; multi-pipe @Switch@ is deferred (loud).
+
+-- | Resolve a @subtract_all_and_deposit@ residual l-value to its stable deposit
+-- address: the root store 'Loc' plus a field-name path. A slice\/index path or
+-- @_@ is rejected loud rather than silently dropped.
+checksumDepositTarget :: forall x mode. (EvalArchExt x, EvalCStep mode)
+                      => C.Expr x -> EvalI mode ChecksumDepositTarget
+checksumDepositTarget e = resolveLValue e >>= \case
+  LDiscard       -> interpError
+    "Tofino Checksum.subtract_all_and_deposit: residual target is '_' (no l-value to deposit into)"
+  LRef loc steps -> ChecksumDepositTarget . (,) loc <$> traverse stepName steps
+  where
+    stepName :: LStep mode -> EvalI mode String
+    stepName (LField _ n) = pure n
+    stepName _            = interpError
+      "Tofino Checksum.subtract_all_and_deposit: residual must be a plain field path (slice/index unsupported)"
+
+-- | Write a value to a checksum deposit target (rebuild the field path; the
+-- 'CA.Location' on each step is only diagnostic, so a synthetic one suffices).
+writeChecksumDeposit :: forall mode. EvalCStep mode
+                     => ChecksumDepositTarget -> Value mode -> EvalI mode ()
+writeChecksumDeposit (ChecksumDepositTarget (loc, names)) =
+  writeLRef (LRef loc (map (LField (initialPos "<checksum-deposit>")) names) :: LRef mode)
+
+-- | The post-extract hook ('scAfterExtract') for active checksum deposit sinks:
+-- subtract the just-extracted field from every active sink's accumulator and
+-- refresh its deposited residual. A no-op when no sink is active (the common
+-- case: nothing sets 'csumDeposit' until @subtract_all_and_deposit@ is called).
+afterExtractAutoSubtract :: forall mode. EvalCStep mode
+                         => Value mode -> EvalI mode ()
+afterExtractAutoSubtract extracted = do
+  cfg <- get
+  sequence_
+    [ do obj' <- checksumSubtract extracted obj
+         putChecksumObject oid obj'
+         writeChecksumDeposit target (checksumResult @mode obj')
+    | (oid, LocalChecksum obj) <- unLocalExternState (rtLocalExternState cfg)
+    , Just target <- [csumDeposit obj] ]
+
 driveTna :: forall mode. EvalCStep mode
          => [StageNode] -> [(String, Int)] -> EvalI mode [OutCopy mode]
 driveTna stages emitBounds = case leaves stages of
-  [igPrsr, ig, igDprsr, egPrsr, eg, egDprsr] -> do
+  [igPrsr, ig, igDprsr, egPrsr, eg, egDprsr] -> localEvalContext withAutoSubtract $ do
     wIngress <- emitBoundOf igDprsr
     wEgress  <- emitBoundOf egDprsr
     -- Ingress provisioning. ingress_intrinsic_metadata_t (64b) + the phase-0
@@ -504,31 +556,50 @@ driveTna stages emitBounds = case leaves stages of
     _ <- runStage ig
     seedDeparseBuffer wIngress
     _ <- runStage igDprsr
-    epIngress <- getEmitted
-    portBV     <- busFieldBV busIgForTm    "ucast_egress_port"
-    igDropCtl  <- busFieldBV busIgForDprsr "drop_ctl"
-    -- Egress: re-parse the ingress-emitted packet with egress_intrinsic_metadata_t
-    -- prepended (egress_port = the forwarded unicast port). No phase-0 at egress.
-    mrgModify' @mode (\c -> c { rtPacket = packetOf epIngress })
-    setBusValid busEgMd
-    seedBus busEgMd
-    setBusField busEgMd "egress_port" (VBits (toSym True) portBV)
-    egPfx <- intrinsicBV busEgMd
-    prependBits egPfx
-    mapM_ seedBus [ busEgFromPrsr, busEgForDprsr, busEgForOport ]
-    _ <- runStage egPrsr
-    _ <- runStage eg
-    seedDeparseBuffer wEgress
-    _ <- runStage egDprsr
-    epEgress  <- getEmitted
-    egDropCtl <- busFieldBV busEgForDprsr "drop_ctl"
-    let present = symNot (droppedBy igDropCtl) .&& symNot (droppedBy egDropCtl)
-    mrgReturn [ OutCopy present (Just portBV) epEgress PNormalUnicast Nothing Nothing ]
+    epIngress   <- getEmitted
+    postIngress <- get
+    portBV    <- busFieldBV busIgForTm    "ucast_egress_port"
+    igDropCtl <- busFieldBV busIgForDprsr "drop_ctl"
+    -- One egress pass per replica. Reset to the post-ingress base so copies are
+    -- independent, re-parse the ingress-emitted bytes with egress_intrinsic_metadata_t
+    -- prepended (egress_port for this copy; no phase-0 at egress), run egress, and
+    -- build the OutCopy gated by the caller's forwarding guard ∧ ¬egress-drop
+    -- (drop_ctl[0]). Unicast is the single copy gated by ¬ingress-drop; multicast /
+    -- copy-to-cpu add more calls (T2-B/C).
+    let runEgress :: U.GetBool mode -> U.GetSomeWordN mode -> PacketPath
+                  -> Maybe (U.GetSomeWordN mode) -> EvalI mode [OutCopy mode]
+        runEgress present egPort path inst
+          | staticallyDead present = mrgReturn []
+          | otherwise = do
+              put postIngress
+              mrgModify' @mode (\c -> c { rtPacket = packetOf epIngress })
+              setBusValid busEgMd
+              seedBus busEgMd
+              setBusField busEgMd "egress_port" (VBits (toSym True) egPort)
+              egPfx <- intrinsicBV busEgMd
+              prependBits egPfx
+              mapM_ seedBus [ busEgFromPrsr, busEgForDprsr, busEgForOport ]
+              _ <- runStage egPrsr
+              _ <- runStage eg
+              seedDeparseBuffer wEgress
+              _ <- runStage egDprsr
+              epEgress  <- getEmitted
+              egDropCtl <- busFieldBV busEgForDprsr "drop_ctl"
+              mrgReturn [ OutCopy (present .&& symNot (droppedBy egDropCtl))
+                                  (Just egPort) epEgress path inst Nothing ]
+    runEgress (symNot (droppedBy igDropCtl)) portBV PNormalUnicast Nothing
   _ -> interpError
     "ArchDriver TnaExt: expected a single Pipeline(ingress_parser, ingress, \
     \ingress_deparser, egress_parser, egress, egress_deparser) - multi-pipe \
     \Switch / MultiParserSwitch is not yet supported"
   where
+    -- T4-C: install the post-extract auto-subtract hook for the whole pipeline,
+    -- so a @subtract_all_and_deposit@ sink created in a parser subtracts every
+    -- subsequently-extracted field. Cheap no-op until a sink is active.
+    withAutoSubtract :: EvalContext mode -> EvalContext mode
+    withAutoSubtract ec =
+      ec { ecStatic = (ecStatic ec) { scAfterExtract = Just afterExtractAutoSubtract } }
+
     -- The TNA intrinsic-metadata buses (struct + header type names).
     busIgMd, busIgFromPrsr, busIgForTm, busIgForDprsr :: String
     busIgMd       = "ingress_intrinsic_metadata_t"
