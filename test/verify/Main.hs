@@ -49,6 +49,8 @@ import Verify.Spec (Binder, E, binderName, bindersToRunInput, specification, val
 import Verify.Temporal.Logic (LTL(..), ltlFormula)
 import Verify.P4TVP4LTL (translate)
 
+import qualified CoreTermTests
+
 import Runtime.Env
   ( RunConfig(..), CPInputModel(..), ActionLifetime(..)
   , MissingInputPolicy(..), emptyControlPlaneInput, cpiTables
@@ -69,7 +71,7 @@ fixtures = "test/verify/fixtures"
 main :: IO ()
 main = do
   caseTree <- discoverCases
-  defaultMain $ testGroup "verify" (handWired ++ [caseTree])
+  defaultMain $ testGroup "verify" (CoreTermTests.tests : handWired ++ [caseTree])
 
 -- | The original hand-wired cases (kept verbatim; the data-driven @*.case@
 -- discovery is additive, see 'discoverCases').
